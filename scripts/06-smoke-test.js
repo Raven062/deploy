@@ -115,20 +115,23 @@ const READY_INTERVAL_MS = 2000;
 // Per-request deadline. A server that accepts connections but never responds
 // must not hang the smoke test, so every fetch is bounded by this timeout.
 const REQUEST_TIMEOUT_MS = Number(process.env.SMOKE_REQUEST_TIMEOUT_MS ?? 10000);
+if (!Number.isInteger(REQUEST_TIMEOUT_MS) || REQUEST_TIMEOUT_MS < 1 || REQUEST_TIMEOUT_MS > 2147483647) {
+  configError("SMOKE_REQUEST_TIMEOUT_MS must be an integer between 1 and 2147483647");
+}
 
 /**
- * fetch() wrapper that aborts after REQUEST_TIMEOUT_MS. Timeouts are surfaced
+ * fetch() wrapper that aborts after the supplied deadline. Timeouts are surfaced
  * as a clear error so callers (and the summary) report a bounded failure.
  */
-async function fetchWithTimeout(url, options = {}) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
   try {
     return await fetch(url, {
       ...options,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
     if (err?.name === "TimeoutError" || err?.name === "AbortError") {
-      throw new Error(`Request to ${url} timed out after ${REQUEST_TIMEOUT_MS}ms`);
+      throw new Error(`Request to ${url} timed out after ${timeoutMs}ms`);
     }
     throw err;
   }
@@ -195,15 +198,20 @@ async function getJson(path, headers = {}) {
 async function waitForBackend() {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   let lastErr;
-  while (Date.now() < deadline) {
+  while (true) {
+    const remaining = Math.floor(deadline - Date.now());
+    if (remaining < 1) break;
     try {
-      const res = await fetchWithTimeout(url("/health"));
+      const res = await fetchWithTimeout(url("/health"), {}, Math.min(REQUEST_TIMEOUT_MS, remaining));
       if (res.ok) return;
       lastErr = new Error(`HTTP ${res.status}`);
     } catch (err) {
       lastErr = err;
     }
-    await new Promise((r) => setTimeout(r, READY_INTERVAL_MS));
+    const delay = deadline - Date.now();
+    if (delay <= 0) break;
+    await new Promise((r) => setTimeout(r, Math.min(READY_INTERVAL_MS, delay)));
+    if (delay <= READY_INTERVAL_MS) break;
   }
   throw new Error(
     `Backend not ready at ${url("/health")} within ${READY_TIMEOUT_MS}ms` +
