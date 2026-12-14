@@ -31,6 +31,8 @@
  *                          (default: the smoke-test BASE URL).
  */
 
+import { parseFrontendConfig } from "./frontend-config.js";
+
 function parseArgs(argv) {
   const opts = { base: null, frontendUrl: null, reportPath: null };
   const rest = [];
@@ -413,15 +415,7 @@ if (OPTS.frontendUrl) {
     const configUrl = `${OPTS.frontendUrl.replace(/\/+$/, "")}/config.js`;
     const res = await fetchWithTimeout(configUrl);
     if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${configUrl}`);
-    const text = await res.text();
-
-    const readValue = (key) => {
-      const re = new RegExp(`${key}\\s*[:=]\\s*["']([^"']*)["']`);
-      const m = text.match(re);
-      return m ? m[1] : null;
-    };
-
-    const network = readValue("network") ?? readValue("NETWORK");
+    const { network, apiBase } = parseFrontendConfig(await res.text());
     if (!network) {
       throw new Error("Frontend config.js does not expose a network value");
     }
@@ -431,7 +425,6 @@ if (OPTS.frontendUrl) {
       );
     }
 
-    const apiBase = readValue("apiBase") ?? readValue("API_BASE") ?? readValue("apiUrl");
     if (!apiBase) {
       throw new Error("Frontend config.js does not expose an API base URL");
     }
