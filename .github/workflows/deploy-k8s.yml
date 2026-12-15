@@ -626,12 +626,12 @@ jobs:
             printf '| **Environment** | %s |\n' "${DEPLOY_ENV}"
             printf '| **Workflow run** | [link](%s) |\n' "${RUN_URL}"
             printf '\n### Source revisions\n\n| Repo | Ref | SHA |\n|---|---|---|\n'
-            printf '| SynapsVault/deploy | main | `%s` |\n' "${DEPLOY_SHA}"
-            printf '| SynapsVault/backend | `%s` | `%s` |\n' "${BACKEND_REF}" "${BACKEND_SHA}"
-            printf '| SynapsVault/frontend | `%s` | `%s` |\n' "${FRONTEND_REF}" "${FRONTEND_SHA}"
+            printf '| SynapsVault/deploy | main | %s |\n' "${DEPLOY_SHA}"
+            printf '| SynapsVault/backend | %s | %s |\n' "${BACKEND_REF}" "${BACKEND_SHA}"
+            printf '| SynapsVault/frontend | %s | %s |\n' "${FRONTEND_REF}" "${FRONTEND_SHA}"
             printf '\n### Image digests\n\n| Image | Digest |\n|---|---|\n'
-            printf '| backend | `%s` |\n' "${BACKEND_IMAGE}"
-            printf '| frontend | `%s` |\n' "${FRONTEND_IMAGE}"
+            printf '| backend | %s |\n' "${BACKEND_IMAGE}"
+            printf '| frontend | %s |\n' "${FRONTEND_IMAGE}"
           } >> "$GITHUB_STEP_SUMMARY"
 
       # #159: always collect diagnostics on failure, sanitized before upload.

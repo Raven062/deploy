@@ -47,7 +47,6 @@ BACKUP_DATE_ISO="${BACKUP_DATE_ISO:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 BACKUP_RUN_ID="${BACKUP_RUN_ID:-$(printf '%s-%s' "$$" "$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || date -u +%N)")}"
 # Execution lock file. Defaults to a file inside the work directory; set
 # BACKUP_LOCK_FILE to a shared path to serialize runs across processes.
-BACKUP_LOCK_FILE="${BACKUP_LOCK_FILE:-${WORK_DIR}/.backup.lock}"
 # Set to 1 to skip acquiring the execution lock (not recommended).
 BACKUP_SKIP_LOCK="${BACKUP_SKIP_LOCK:-0}"
 # Required free bytes on the staging filesystem before a dump is created.
@@ -58,6 +57,7 @@ BACKUP_SKIP_FREE_SPACE_CHECK="${BACKUP_SKIP_FREE_SPACE_CHECK:-0}"
 
 # Working directory for staging artifacts.
 WORK_DIR="${BACKUP_WORK_DIR:-$(mktemp -d -t soroban-backup-XXXXXXXX)}"
+BACKUP_LOCK_FILE="${BACKUP_LOCK_FILE:-${WORK_DIR}/.backup.lock}"
 # Caller-owned directories may contain unrelated files; preserve them by default.
 if [[ -n "${BACKUP_WORK_DIR:-}" ]]; then
   CLEANUP_WORK_DIR="${BACKUP_CLEANUP_WORK_DIR:-0}"

@@ -129,7 +129,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_M
   try {
     return await fetch(url, {
       ...options,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: globalThis.AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
     if (err?.name === "TimeoutError" || err?.name === "AbortError") {
@@ -351,7 +351,7 @@ await check("Admin stats endpoint protected", async () => {
     let target;
     try {
       target = new URL(location, url("/admin/stats"));
-    } catch (err) {
+    } catch {
       throw new Error(`Authenticated request redirected to an invalid Location "${location}"`);
     }
     if (target.origin !== new URL(BASE).origin) {

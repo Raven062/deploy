@@ -81,22 +81,19 @@ test('05-seed-catalog.js creates publishers, publishes 3 resources, and verifies
 });
 
 const HEALTHY = { status: 'healthy' };
-const REGISTRY = { resources: 2, publishers: 2, network: 'testnet' };
+const REGISTRY = { resourceCount: 3, network: 'testnet' };
 
 function smokeScenario(overrides = {}) {
   return [
     { status: 200, json: HEALTHY },
     { status: 200, json: HEALTHY },
-    { status: 200, json: { resourceCount: 3 } },
+    { status: 200, json: REGISTRY },
     { status: 200, json: { resources: [{ id: 'res-1' }, { id: 'res-2' }] } },
     { status: 402, json: { error: 'Payment Required' } },
     { status: 401, json: {} },
     { status: 403, json: {} },
     { status: 200, json: { resources: 2, publishers: 2 } },
     { status: 200, json: { openapi: '3.0.0', info: { title: 'API', version: '1.0.0' } } },
-  ]);
-    { status: 200, json: REGISTRY },
-    { status: 200, text: '<html>Swagger</html>' },
     ...(overrides.tail ?? []),
   ];
 }
@@ -317,6 +314,8 @@ test('06-smoke-test.js --frontend-url fails when config.js targets the wrong env
   assert.equal(status, 1);
   assert.match(stderr, /frontend/i);
   assert.match(stdout, /6 passed  \/  1 failed/);
+});
+
 test('06-smoke-test.js rejects invalid SMOKE_READY_TIMEOUT_MS before any network calls', () => {
   for (const value of ['NaN', 'Infinity', '-1', '0']) {
     const { status, stderr, requested } = runWithStub(

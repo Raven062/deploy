@@ -382,7 +382,6 @@ test('deployment resume rejects contract IDs from another network', () => {
 });
 
 test('inspectContractTtl reports remaining TTL and warns below the minimum', async () => {
-  const { nativeToScVal } = require('@stellar/stellar-sdk');
   const latestLedger = 1000;
   const instanceLiveUntil = 1000 + 5000;
   const codeLiveUntil = 1000 + 200;

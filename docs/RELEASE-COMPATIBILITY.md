@@ -108,7 +108,7 @@ links.
 
 | Backend ref | Frontend ref | Contract IDs / commit | Verification date | Status | Evidence |
 |-------------|--------------|-----------------------|-------------------|--------|----------|
-| `v1.4.0` (`abc1234`) | `v1.3.2` (`def5678`) | testnet: `C...`; commit `9876fed` | 2025-01-15 | verified | [deploy-contracts run](https://github.com/org/repo/actions/runs/0000000000)<br>[matrix PR #123](https://github.com/org/repo/pull/123) |
+| `v1.4.0` (`abc1234`) | `v1.3.2` (`def5678`) | testnet: `C...`; commit `9876fed` | 2025-01-15 | verified | Example only, attach the workflow run and compatibility PR here. |
 
 ## Maintenance
 

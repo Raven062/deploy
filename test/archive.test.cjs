@@ -252,7 +252,6 @@ for manifest in invalid:
 });
 
 test('archive validation enforces the component allowlist', () => {
-test('backup status reports upload success and prune failure independently', () => {
   const result = spawnSync(
     'python3',
     [
@@ -310,6 +309,19 @@ rejects(allowed + [('nested/database.sql.gz', tarfile.REGTYPE, 0o644, b'data')])
 rejects([allowed[0], allowed[2]])
 rejects([allowed[1], allowed[2]])
 rejects([allowed[2]])
+`,
+    ],
+    { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' }
+  );
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
+});
+
+test('backup status reports upload success and prune failure independently', () => {
+  const result = spawnSync(
+    'python3',
+    [
+      '-c',
+      `
 import importlib.util
 spec = importlib.util.spec_from_file_location('validator', 'scripts/validate-archive.py')
 module = importlib.util.module_from_spec(spec)

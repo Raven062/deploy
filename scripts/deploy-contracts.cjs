@@ -1483,11 +1483,9 @@ async function main() {
   // Concurrency guard: acquire before any signing/submission.
   const lockFile = args.dryRun ? null : acquireLock(network, keypair.publicKey());
 
-  await verifyNetworkIdentity({ server, network, networkPassphrase });
-
-  await preflightChecks({ server, keypair, network, contracts, dryRun: args.dryRun });
   try {
-    await runDeployment({ args, server, keypair, network, networkPassphrase, adminAddress, contracts, manifest });
+    await verifyNetworkIdentity({ server, network, networkPassphrase });
+    await runDeployment({ args, server, keypair, network, networkPassphrase, adminAddress, contracts, manifest, minInstanceTtl, minCodeTtl, ttlFailMode, maxFee, maxTotalFee, confirmTimeoutMs });
   } finally {
     releaseLock(lockFile);
   }
@@ -1502,6 +1500,7 @@ async function runDeployment({
   adminAddress,
   contracts,
   manifest,
+  minInstanceTtl, minCodeTtl, ttlFailMode, maxFee, maxTotalFee, confirmTimeoutMs,
 }) {
   await preflightChecks({ server, keypair, network, contracts, dryRun: args.dryRun, manifest });
 
