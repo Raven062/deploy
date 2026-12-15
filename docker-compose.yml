@@ -131,7 +131,7 @@ services:
       - app_network
 
   prometheus:
-    image: prom/prometheus:v3.16.0
+    image: prom/prometheus:v3.17.0
     container_name: app_prometheus
     restart: unless-stopped
     environment:
@@ -201,7 +201,7 @@ services:
       - app_network
 
   grafana:
-    image: grafana/grafana:13.3.2
+    image: grafana/grafana:13.4.0
     container_name: app_grafana
     restart: unless-stopped
     profiles:
