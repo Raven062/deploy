@@ -788,7 +788,10 @@ fi
 IFS=$'\t' read -r AUDIT_TARGET_HOST AUDIT_TARGET_PORT AUDIT_TARGET_DB AUDIT_TARGET_USER \
   <<< "$(parse_db_identity "$TARGET_DATABASE_URL")"
 
-for tool in psql gzip tar sha256sum python3; do
+if [[ "$PLAN_ONLY" != "true" ]]; then
+  command -v psql >/dev/null 2>&1 || die 1 "required tool not found: psql"
+fi
+for tool in gzip tar sha256sum python3; do
   command -v "$tool" >/dev/null 2>&1 || die 1 "required tool not found: $tool"
 done
 
@@ -914,7 +917,9 @@ latest_backup_name() {
 # ---------------------------------------------------------------------------
 # Preflight the target before any download or decryption work
 # ---------------------------------------------------------------------------
-preflight_target "$TARGET_DATABASE_URL" "$VERIFY_ONLY"
+if [[ "$PLAN_ONLY" != "true" ]]; then
+  preflight_target "$TARGET_DATABASE_URL" "$VERIFY_ONLY"
+fi
 
 # ---------------------------------------------------------------------------
 # Download, verify, decrypt, extract

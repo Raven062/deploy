@@ -56,22 +56,21 @@ ENV NODE_ENV=production
 COPY --from=prod-deps /app/node_modules/postgres ./node_modules/postgres
 COPY --from=prod-deps /app/node_modules/drizzle-orm ./node_modules/drizzle-orm
 COPY drizzle ./drizzle
-COPY <<'JS' migrate.mjs
-import postgres from "postgres";
-import { drizzle } from "drizzle-orm/postgres-js";
-import { migrate } from "drizzle-orm/postgres-js/migrator";
-if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
-const client = postgres(process.env.DATABASE_URL, { max: 1 });
-try {
-  await migrate(drizzle(client), {
-    migrationsFolder: "./drizzle",
-    migrationsSchema: "public",
-    migrationsTable: "__drizzle_migrations",
-  });
-} finally {
-  await client.end();
-}
-JS
+RUN printf '%s\n' \
+    'import postgres from "postgres";' \
+    'import { drizzle } from "drizzle-orm/postgres-js";' \
+    'import { migrate } from "drizzle-orm/postgres-js/migrator";' \
+    'if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");' \
+    'const client = postgres(process.env.DATABASE_URL, { max: 1 });' \
+    'try {' \
+    '  await migrate(drizzle(client), {' \
+    '    migrationsFolder: "./drizzle",' \
+    '    migrationsSchema: "public",' \
+    '    migrationsTable: "__drizzle_migrations",' \
+    '  });' \
+    '} finally {' \
+    '  await client.end();' \
+    '}' > migrate.mjs
 USER node
 CMD ["node", "migrate.mjs"]
 
