@@ -45,21 +45,35 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
 # npm links the local registry package, so build its entrypoint before the API.
-RUN npx --no-install tsc -p packages/registry-client && npm run build && test -f dist/index.js
+RUN npm run build && test -f dist/index.js
 
 # ---------- Target: migrate ----------
-# Use the same locked Drizzle, dotenv and PostgreSQL driver as CI.
+# Run the SQL journal with the locked Drizzle runtime and postgres-js.
+# Generating migrations needs the compiler. Applying them only needs the driver.
 FROM node:${NODE_VERSION}-alpine AS migrate
 WORKDIR /app
 ENV NODE_ENV=production
-COPY --from=deps /app/node_modules ./node_modules
-
-# Only the config and migrations are required at runtime.
-COPY drizzle.config.ts ./drizzle.config.ts
+COPY --from=prod-deps /app/node_modules/postgres ./node_modules/postgres
+COPY --from=prod-deps /app/node_modules/drizzle-orm ./node_modules/drizzle-orm
 COPY drizzle ./drizzle
-
+COPY <<'JS' migrate.mjs
+import postgres from "postgres";
+import { drizzle } from "drizzle-orm/postgres-js";
+import { migrate } from "drizzle-orm/postgres-js/migrator";
+if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
+const client = postgres(process.env.DATABASE_URL, { max: 1 });
+try {
+  await migrate(drizzle(client), {
+    migrationsFolder: "./drizzle",
+    migrationsSchema: "public",
+    migrationsTable: "__drizzle_migrations",
+  });
+} finally {
+  await client.end();
+}
+JS
 USER node
-CMD ["./node_modules/.bin/drizzle-kit", "migrate"]
+CMD ["node", "migrate.mjs"]
 
 # ---------- Target: runtime (default) ----------
 FROM node:${NODE_VERSION}-alpine AS runtime

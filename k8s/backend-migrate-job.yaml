@@ -27,7 +27,7 @@ spec:
       containers:
         - name: migrate
           image: backend-migrate
-          command: ["./node_modules/.bin/drizzle-kit", "migrate"]
+          command: ["node", "migrate.mjs"]
           env:
             - name: HOME
               value: /tmp

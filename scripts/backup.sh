@@ -255,7 +255,7 @@ cleanup() {
   fi
   exit "${exit_code}"
 }
-trap cleanup EXIT
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then trap cleanup EXIT; fi
 
 # ---------------------------------------------------------------------------
 # Validation helpers
@@ -279,7 +279,7 @@ validate_artifact_name() {
   fi
 
   # Control characters (0x00-0x1F, 0x7F).
-  if printf '%s' "${value}" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+  if [[ "$value" =~ [[:cntrl:]] ]]; then
     die 2 "${label} contains control characters: $(printf '%q' "${value}")"
   fi
 
@@ -374,6 +374,7 @@ check_free_space() {
 
   if [[ "${available_bytes}" -lt "${BACKUP_REQUIRED_FREE_BYTES}" ]]; then
     FAILURE_REASON="insufficient_space"
+    printf 'backup_staging_free_space_bytes %s\n' "$available_bytes" >&2
     die 1 "Insufficient free space in ${WORK_DIR}: ${available_bytes} bytes available, ${BACKUP_REQUIRED_FREE_BYTES} required (set BACKUP_REQUIRED_FREE_BYTES to adjust)"
   fi
   debug "Free space check passed: ${available_bytes} bytes available, ${BACKUP_REQUIRED_FREE_BYTES} required"
@@ -1347,7 +1348,7 @@ main() {
     db_checksum="$(sha256sum "${staging_dir}/database.sql.gz" | awk '{print $1}')"
   fi
   if [[ -d "${staging_dir}/contracts" ]]; then
-    contracts_checksum="$(cd "${staging_dir}" && tar --sort=name -cf - contracts 2>/dev/null | sha256sum | awk '{print $1}')"
+    contracts_checksum="$(cd "${staging_dir}" && tar --sort=name --owner=0 --group=0 --numeric-owner -cf - contracts 2>/dev/null | sha256sum | awk '{print $1}')"
   fi
 
   # 6. Upload encrypted archive + manifest.
@@ -1499,4 +1500,4 @@ prune_old_backups() {
 
 # Called directly (not as `if ! main`) so `set -e` stays in effect inside it;
 # failure metrics are emitted by the EXIT trap.
-main
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main; fi
