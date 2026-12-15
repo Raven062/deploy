@@ -22,12 +22,9 @@ FROM node:${NODE_VERSION}-alpine AS deps
 ARG NPM_FLAGS
 WORKDIR /app
 
-# Build tooling for any native modules
-RUN apk add --no-cache python3 make g++
-
-COPY package.json package-lock.json* ./
-# Skip lifecycle scripts: the postinstall symlinks packages/registry-client,
-# which is not copied yet. It is vendored explicitly below instead.
+COPY package.json package-lock.json ./
+COPY packages/registry-client/package.json ./packages/registry-client/
+# Install the local registry package from its manifest before copying sources.
 # Require the committed lockfile to keep the image reproducible.
 RUN npm ci --ignore-scripts ${NPM_FLAGS}
 
@@ -36,9 +33,8 @@ FROM node:${NODE_VERSION}-alpine AS prod-deps
 ARG NPM_FLAGS
 WORKDIR /app
 
-RUN apk add --no-cache python3 make g++
-
-COPY package.json package-lock.json* ./
+COPY package.json package-lock.json ./
+COPY packages/registry-client/package.json ./packages/registry-client/
 RUN npm ci --omit=dev --ignore-scripts ${NPM_FLAGS}
 
 COPY packages/registry-client ./packages/registry-client

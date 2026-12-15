@@ -270,7 +270,7 @@ configured minimums, and record them in the deployment notes.
 
 > **Testnet resets:** a Stellar testnet reset wipes all ledger state, including
 > contracts and their TTLs. Follow the
-> [testnet reset recovery runbook](./testnet-reset-recovery.md) to re-fund
+> [testnet reset recovery runbook](./runbooks/stellar-testnet-reset.md) to re-fund
 > accounts, redeploy contracts and reconcile the backend catalog.
 
 ---

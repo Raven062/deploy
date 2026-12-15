@@ -301,20 +301,7 @@ modify any real incident alert thresholds, alert rules, or production routes.
 
 ### Run the drill
 
-The automated drill lives in [`monitoring/drill/alert-delivery-drill.sh`](../monitoring/drill/alert-delivery-drill.sh).
-From the repository root:
-
-```bash
-# Defaults: Alertmanager at http://localhost:9093, evidence in monitoring/drill/evidence/
-./monitoring/drill/alert-delivery-drill.sh
-
-# Override the Alertmanager URL and evidence directory
-ALERTMANAGER_URL=http://alertmanager.example.com:9093 \
-  EVIDENCE_DIR=./drill-evidence \
-  ./monitoring/drill/alert-delivery-drill.sh
-```
-
-The script performs these steps:
+Use the following manual procedure against an approved test Alertmanager. Set `ALERTMANAGER_URL` to its base URL before starting.
 
 1. Posts a firing drill alert to Alertmanager:
 

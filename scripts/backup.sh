@@ -175,9 +175,7 @@ UPLOAD_STATUS="pending"
 RETENTION_STATUS="pending"
 UPLOAD_ERROR=""
 RETENTION_ERROR=""
-UPLOADED_OBJECT_KEY=""
 UPLOADED_SIZE_BYTES="0"
-UPLOADED_CHECKSUM=""
 
 # ---------------------------------------------------------------------------
 # Logging helpers
@@ -1170,6 +1168,8 @@ write_manifest() {
   local enc_basename
   enc_basename="$(basename "${encrypted_file}")"
 
+  local manifest_name
+  manifest_name="$(basename "${MANIFEST_PATH}")"
   cat > "${MANIFEST_PATH}" <<EOF
 {
   "schemaVersion": ${BACKUP_MANIFEST_SCHEMA_VERSION},
@@ -1216,7 +1216,7 @@ write_manifest() {
   "artifacts": {
     "archive": "$(json_escape "$(basename "${ARCHIVE_PATH}")")",
     "encrypted": "$(json_escape "${enc_basename}")",
-    "manifest": "$(json_escape "$(basename "${MANIFEST_PATH}")")"
+    "manifest": "$(json_escape "${manifest_name}")"
   }
 }
 EOF
@@ -1360,8 +1360,6 @@ main() {
   [[ "${BACKUP_SKIP_CONTRACTS}" != "1" ]] && contracts_included="true"
 
   UPLOADED_SIZE_BYTES="${size_bytes}"
-  UPLOADED_CHECKSUM="${checksum}"
-  UPLOADED_OBJECT_KEY="${encrypted_key}"
 
   write_manifest "${ENCRYPTED_PATH}" "${checksum}" "${size_bytes}" \
     "${encrypted_key}" "${db_included}" "${contracts_included}" \

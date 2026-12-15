@@ -244,6 +244,7 @@ audit_verification() {
 
 # Emit the sanitized JSON audit report. Never includes passwords: target
 # identity is host/port/db/user only and all free-form details are redacted.
+# shellcheck disable=SC2329  # called by cleanup through the EXIT trap
 write_audit_report() {
   [[ -n "$AUDIT_REPORT_PATH" ]] || return 0
   local ended_at

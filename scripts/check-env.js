@@ -129,6 +129,7 @@ const STRKEY_FIELDS = {
   STELLAR_CONTRACT_VAULT_REGISTRY: 'contract',
   STELLAR_CONTRACT_ACCESS_LEASE: 'contract',
   STELLAR_CONTRACT_SUBSCRIPTION: 'contract',
+  STELLAR_CONTRACT_ID: 'contract',
   USDC_CONTRACT_ID: 'contract',
 };
 
@@ -388,7 +389,11 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
   /** @type {Record<string, string>} */
   const resolved = {};
 
-  for (const spec of specs) {
+  const fields = [...specs];
+  if (process.env.STELLAR_CONTRACT_ID !== undefined || fileEnv.STELLAR_CONTRACT_ID !== undefined) {
+    fields.push({ name: 'STELLAR_CONTRACT_ID', description: 'Stellar contract ID' });
+  }
+  for (const spec of fields) {
     // process.env takes precedence over the file (mirrors how dotenv works in apps)
     const value = process.env[spec.name] ?? fileEnv[spec.name];
     if (isBlank(value)) {
@@ -628,7 +633,7 @@ export function run(argv = process.argv.slice(2), cwd = process.cwd()) {
   const resolvedEnvFile = resolve(cwd, envFile);
   const { env: fileEnv, occurrences } = parseEnvFileDetailed(resolvedEnvFile);
   const duplicates = findDuplicateKeys(occurrences);
-  const specs = TARGETS[target];
+  const specs = [...TARGETS[target]];
 
   const result = validateEnv(specs, fileEnv, target, { strict });
   const { ok, missing, placeholder, invalidUrl, testnet, insecureUrl, invalidNetwork, invalidKey, keyMismatch } = result;
