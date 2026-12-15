@@ -477,6 +477,28 @@ jobs:
           JS
       - name: Check env (compose)
         run: node scripts/check-env.js --target compose --env-file .env
+      - name: Set up verified PostgreSQL TLS for the isolated stack
+        run: |
+          mkdir -p "$RUNNER_TEMP/pg-tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=postgres' \
+            -addext 'subjectAltName=DNS:postgres' \
+            -keyout "$RUNNER_TEMP/pg-tls/server.key" -out "$RUNNER_TEMP/pg-tls/server.crt"
+          pg_uid=$(docker run --rm --entrypoint id postgres:19-alpine -u postgres)
+          sudo chown "$pg_uid" "$RUNNER_TEMP/pg-tls/server.key"
+          sudo chmod 600 "$RUNNER_TEMP/pg-tls/server.key"
+          cat > compose.ci.yaml <<'YAML'
+          services:
+            postgres:
+              volumes:
+                - ${RUNNER_TEMP}/pg-tls:/pg-tls:ro
+              command: [postgres, -c, ssl=on, -c, ssl_cert_file=/pg-tls/server.crt, -c, ssl_key_file=/pg-tls/server.key]
+            backend:
+              volumes:
+                - ${RUNNER_TEMP}/pg-tls/server.crt:/tmp/postgres.crt:ro
+              environment:
+                NODE_EXTRA_CA_CERTS: /tmp/postgres.crt
+          YAML
+          echo 'COMPOSE_FILE=docker-compose.yml:compose.ci.yaml' >> "$GITHUB_ENV"
       - name: Start stack and seed a catalog entry in the disposable database
         env:
           BACKEND_SRC: ./src/backend
