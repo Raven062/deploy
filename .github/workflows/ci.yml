@@ -723,7 +723,6 @@ jobs:
           set -euo pipefail
           cat > /tmp/config-fixture.mjs <<'EOF'
           import { execFileSync } from 'node:child_process';
-          import { readFileSync } from 'node:fs';
 
           const fixtures = [
             { name: 'quotes', value: `he said "hi" and 'bye'` },
@@ -739,15 +738,19 @@ jobs:
                 'run', '--rm',
                 '-e', 'APP_API_URL=/api',
                 '-e', 'APP_NETWORK=mainnet',
-                '-e', `APP_EXTRA=${fixture.value}`,
+                '-e', `APP_SENTRY_DSN=${fixture.value}`,
                 'synapsvault/frontend:ci',
-                'cat', '/usr/share/nginx/html/config.js',
+                'sh', '-ec', '/docker-entrypoint.d/40-generate-config.sh && cat /tmp/config.js',
               ],
               { encoding: 'utf8' },
             );
-            // Parse as a module without executing injected code.
-            const parsed = new Function(`${output}\nreturn CONFIG;`)();
-            if (parsed.APP_EXTRA !== fixture.value) {
+            const prefix = 'window.__APP_CONFIG__ = ';
+            const assignment = output.trim();
+            if (!assignment.startsWith(prefix) || !assignment.endsWith(';')) {
+              throw new Error('Unexpected runtime config format');
+            }
+            const parsed = JSON.parse(assignment.slice(prefix.length, -1));
+            if (parsed.sentryDsn !== fixture.value || parsed.network !== 'mainnet' || parsed.apiUrl !== '/api') {
               throw new Error(`round-trip mismatch for ${fixture.name}`);
             }
             if (globalThis.pwned) {
