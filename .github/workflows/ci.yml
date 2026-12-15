@@ -506,18 +506,40 @@ jobs:
           DEPLOY_DOCKERFILES_DIR: ../..
         run: |
           docker compose up -d --wait --wait-timeout 180
-          docker compose exec -T postgres psql -U postgres -d app -v ON_ERROR_STOP=1 <<'SQL'
-          BEGIN;
-          INSERT INTO publishers (id, name, email, wallet_address, api_key_hash)
-          VALUES ('ci-publisher', 'CI publisher', 'ci@example.invalid',
-                  'GDEJJLXV2CNHF5HEGX34MU4G6L4PRVUAGD4ANF77ZDYTQJKSDSDYVVI6', md5(random()::text));
-          INSERT INTO resources (id, publisher_id, title, price, wallet_address, resource_type,
-                                 external_url, verification_status, listed, scan_status)
-          SELECT 'ci-resource', id, 'Smoke test', '1.00', wallet_address, 'link',
-                 'https://example.com/', 'verified', true, 'clean'
-          FROM publishers WHERE id = 'ci-publisher';
-          COMMIT;
-          SQL
+          docker compose exec -T backend node --input-type=module <<'JS'
+          import { contract, Networks, StrKey } from '@stellar/stellar-sdk';
+          import { randomBytes } from 'node:crypto';
+          import postgres from 'postgres';
+          import { stroopsToUsdc } from './dist/lib/stellarRegistry.js';
+
+          // Read the deployed testnet ABI. The paywall independently checks this price.
+          const registry = await contract.Client.from({
+            contractId: process.env.REGISTRY_CONTRACT_ID,
+            rpcUrl: process.env.SOROBAN_RPC_URL,
+            networkPassphrase: Networks.TESTNET,
+          });
+          const params = { start: 0, limit: 10, only_listed: true, tag: undefined };
+          const inputs = registry.spec.getFunc('list').inputs().map(input => input.name().toString());
+          const args = Object.fromEntries(inputs.map(name => [name, params[name]]));
+          const page = (await registry.list(args)).result;
+          const entry = page.find(item => item.listed !== false && item.price > 0n &&
+            /^[a-zA-Z0-9_-]{1,128}$/.test(item.id) && StrKey.isValidEd25519PublicKey(item.creator));
+          if (!entry) throw new Error('No active paid testnet resource available for the smoke test');
+          const sql = postgres(process.env.DATABASE_URL, {ssl: {rejectUnauthorized: true}, max: 1});
+          try {
+            await sql.begin(async tx => {
+              await tx`INSERT INTO publishers (id, name, email, wallet_address, api_key_hash)
+                VALUES ('ci-publisher', 'CI publisher', 'ci@example.invalid',
+                        ${entry.creator}, ${randomBytes(32).toString('hex')})`;
+              await tx`INSERT INTO resources (id, publisher_id, title, price, wallet_address, resource_type,
+                                              external_url, verification_status, listed, scan_status)
+                VALUES (${entry.id}, 'ci-publisher', 'Smoke test', ${stroopsToUsdc(BigInt(entry.price))},
+                        ${entry.creator}, 'link', 'https://example.com/', 'verified', true, 'clean')`;
+            });
+          } finally {
+            await sql.end();
+          }
+          JS
       - name: Run smoke test
         # --report writes a machine-readable JSON report (check names, duration,
         # result and sanitized errors). The script still exits nonzero on any
