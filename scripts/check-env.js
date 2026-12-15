@@ -275,8 +275,10 @@ const URL_PROTOCOLS = {
  * @param {string} filePath
  * @returns {Record<string, string>}
  */
-export function parseEnvFile(filePath) {
-  return parseEnvFileDetailed(filePath).env;
+export function parseEnvFile(filePath, { withDuplicates = false } = {}) {
+  const { env, occurrences } = parseEnvFileDetailed(filePath);
+  if (!withDuplicates) return env;
+  return { values: env, duplicates: findDuplicateKeys(occurrences) };
 }
 
 /**
@@ -451,6 +453,8 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
   }
 
   return {
+    values: Object.fromEntries(fields.filter(field => !field.secret && resolved[field.name] !== undefined)
+      .map(field => [field.name, resolved[field.name]])),
     ok: [missing, placeholder, invalidUrl, testnet, insecureUrl, invalidNetwork, invalidKey, keyMismatch].every(items => items.length === 0),
     missing, placeholder, invalidUrl, testnet, insecureUrl, invalidNetwork, invalidKey, keyMismatch,
   };

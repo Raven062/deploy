@@ -363,6 +363,9 @@ jobs:
             -e 's#\${ALERTMANAGER_SMTP_FROM}#alerts@example.com#g' \
             -e 's#\${ALERTMANAGER_SMTP_AUTH_USERNAME}#ci-user#g' \
             -e 's#\${ALERTMANAGER_SMTP_AUTH_PASSWORD}#ci-password#g' \
+            -e 's#\${ALERTMANAGER_DRILL_SLACK_WEBHOOK_URL}#https://hooks.slack.com/services/ci/drill/webhook#g' \
+            -e 's#\${ALERTMANAGER_DRILL_SLACK_CHANNEL}#ci-drills#g' \
+            -e 's#\${ALERTMANAGER_DRILL_EMAIL_TO}#drills@example.com#g' \
             -e 's#\${ALERTMANAGER_SLACK_WEBHOOK_URL}#https://hooks.slack.com/services/ci/test/webhook#g' \
             -e 's#\${ALERTMANAGER_SLACK_CHANNEL}#ci-alerts#g' \
             -e 's#\${ALERTMANAGER_PAGERDUTY_SERVICE_KEY}#ci-pagerduty-key#g' \

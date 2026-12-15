@@ -82,6 +82,8 @@ test('parseArgs accepts equals syntax and rejects unknown or valueless options',
     target: 'k8s',
     envFile: 'dev.env',
     help: false,
+    json: false,
+    strict: false,
   });
   assert.throws(() => parseArgs(['--unknown']), /unknown argument/);
   assert.throws(() => parseArgs(['--target']), /requires a value/);
@@ -177,7 +179,15 @@ test('run --json exits zero for a valid environment', async () => {
   const { run } = await checkEnv;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-env-test-'));
   const file = path.join(dir, '.env');
-  fs.writeFileSync(file, 'SUPABASE_URL=http://localhost:54321\n');
+  const account = Keypair.random();
+  fs.writeFileSync(file, [
+    'SUPABASE_URL=http://localhost:54321', 'POSTGRES_USER=fixture', 'POSTGRES_PASSWORD=fixture',
+    'POSTGRES_DB=fixture', 'STELLAR_NETWORK=testnet', 'SOROBAN_RPC_URL=https://rpc.example.org',
+    'STELLAR_PUBLIC_KEY=' + account.publicKey(), 'STELLAR_SECRET_KEY=' + account.secret(),
+    'REGISTRY_SECRET_KEY=' + account.secret(), 'AGENT_SECRET_KEY=' + account.secret(),
+    'SUPABASE_ANON_KEY=fixture', 'SUPABASE_SERVICE_KEY=fixture',
+    'ADMIN_API_KEY=fixture', 'OPENROUTER_API_KEY=fixture',
+  ].join('\n'));
 
   const previousSupabaseUrl = process.env.SUPABASE_URL;
   delete process.env.SUPABASE_URL;
