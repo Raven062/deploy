@@ -1,0 +1,81 @@
+name: Validate paired PR images
+on:
+  push:
+    branches: [ci/verify-locks-dec15]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: synapse
+          POSTGRES_PASSWORD: synapse
+          POSTGRES_DB: synapsvault
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: a6af102e55f45e5388d4a2c1ccbeccd986a28710
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: SynapsVault/backend
+          ref: 29a5dc39fe3033bdde612a3d336c720b4e26e423
+          path: app
+          persist-credentials: false
+      - name: Verify migration image on disposable Postgres
+        env:
+          DATABASE_URL: postgres://synapse:synapse@127.0.0.1:5432/synapsvault
+        run: |
+          docker build -f backend/Dockerfile --target migrate -t migration:ci app
+          docker run --rm --network host -e DATABASE_URL migration:ci
+          docker run --rm --network host -e DATABASE_URL migration:ci
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM resource_scan_jobs'
+      - name: Build paired backend runtime
+        run: docker build -f backend/Dockerfile --target runtime -t synapsvault-backend:ci app
+      - name: Start container
+        run: |
+          # Throwaway, unfunded keypair generated per run.
+          SECRET=$(docker run --rm synapsvault-backend:ci node -e \
+            "console.log(require('@stellar/stellar-sdk').Keypair.random().secret())")
+          docker run -d --name api --network host \
+            -e DATABASE_URL=postgres://synapse:synapse@127.0.0.1:5432/synapsvault \
+            -e PAY_TO=GDEJJLXV2CNHF5HEGX34MU4G6L4PRVUAGD4ANF77ZDYTQJKSDSDYVVI6 \
+            -e AGENT_SECRET_KEY="$SECRET" \
+            -e REGISTRY_SECRET_KEY="$SECRET" \
+            -e VAULT_REGISTRY_CONTRACT_ID=CBQEIMSRPSRKJJHGOELZTP3CISZVHZ6WPKZTWJMYZXHFXPGHHWFQBD4H \
+            -e REGISTRY_CONTRACT_ID=CBQEIMSRPSRKJJHGOELZTP3CISZVHZ6WPKZTWJMYZXHFXPGHHWFQBD4H \
+            -e OPENROUTER_API_KEY=ci-placeholder \
+            -e SUPABASE_URL=https://placeholder.supabase.co \
+            -e SUPABASE_SERVICE_KEY=ci-placeholder \
+            -e ADMIN_API_KEY=ci-admin-key \
+            -e BASE_URL=http://127.0.0.1:3000 \
+            -e WEB_APP_URL=http://127.0.0.1:5173 \
+            -e SIGNING_SECRET_KEY="$SECRET" \
+            -e WORKERS_ENABLED=false \
+            synapsvault-backend:ci
+
+      - name: Smoke test
+        run: |
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:3000/health && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:3000/health
+          curl -fsS http://127.0.0.1:3000/openapi.json > /dev/null
+          curl -fsS "http://127.0.0.1:3000/resources?limit=1"
+          curl -fsS http://127.0.0.1:3000/admin/stats -H "X-Admin-Key: ci-admin-key"
+          code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/publishers/me)
+          test "$code" = "401"
+
+      - name: Container logs
+        if: always()
+        run: docker logs api || true
