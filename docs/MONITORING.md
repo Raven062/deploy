@@ -455,7 +455,7 @@ unbounded:
 | Service | Retention flag | Default |
 | --- | --- | --- |
 | Prometheus | `--storage.tsdb.retention.time` | `15d` |
-| Prometheus | `--storage.tsdb.retention.size` | `10GB` |
+| Prometheus | `--storage.tsdb.retention.size` | `4GB` |
 | Alertmanager | `--data.retention` | `120h` |
 | Grafana | database retention (provisioned dashboards only; no metric storage) | n/a |
 

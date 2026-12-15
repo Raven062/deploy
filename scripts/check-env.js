@@ -100,7 +100,7 @@ function isPlaceholder(value) {
 function isBlank(value) {
   if (value === undefined || value === null) return true;
   if (typeof value !== 'string') return false;
-  if (value.trim() !== '') return false;
+  value = value.trim();
   // Quoted whitespace, e.g. `" "` or `'  '`, is also considered blank.
   const unquoted = value.replace(/^(['"])(.*)\1$/s, '$2');
   return unquoted.trim() === '';
@@ -114,7 +114,7 @@ function isBlank(value) {
  * Supported Stellar network identifiers. Values are compared case-insensitively.
  * @type {string[]}
  */
-const SUPPORTED_NETWORKS = ['testnet', 'mainnet', 'futurenet', 'standalone'];
+const SUPPORTED_NETWORKS = ['testnet', 'mainnet'];
 
 /**
  * Field kinds that receive StrKey validation.
@@ -129,6 +129,7 @@ const STRKEY_FIELDS = {
   STELLAR_CONTRACT_VAULT_REGISTRY: 'contract',
   STELLAR_CONTRACT_ACCESS_LEASE: 'contract',
   STELLAR_CONTRACT_SUBSCRIPTION: 'contract',
+  CONTRACT_ID: 'contract',
   STELLAR_CONTRACT_ID: 'contract',
   USDC_CONTRACT_ID: 'contract',
 };
@@ -421,7 +422,7 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
       }
     }
     if (spec.name === 'STELLAR_NETWORK') {
-      if (!SUPPORTED_NETWORKS.includes(value.trim().toLowerCase())) invalidNetwork.push(spec.name);
+      if (!SUPPORTED_NETWORKS.includes(value)) invalidNetwork.push(spec.name);
       if (strict && /testnet/i.test(value)) testnet.push(spec.name);
     }
     const strKeyKind = STRKEY_FIELDS[spec.name];
@@ -442,7 +443,7 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
     try {
       const derived = Keypair.fromSecret(secret).publicKey();
       if (derived !== publicKey) {
-        keyMismatch.push('STELLAR_PUBLIC_KEY');
+        keyMismatch.push('STELLAR_PUBLIC_KEY', 'STELLAR_SECRET_KEY');
       }
     } catch {
       // A secret that cannot be parsed was already reported via invalidKey.
@@ -453,7 +454,15 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
   }
 
   return {
-    values: Object.fromEntries(fields.filter(field => !field.secret && resolved[field.name] !== undefined)
+    invalidStrKey: invalidKey,
+    errors: [
+      ...invalidNetwork.map(name => `${name} must be testnet or mainnet`),
+      ...invalidKey.map(name => `${name} has an invalid checksum or encoding`),
+      ...keyMismatch.map(name => `${name} does not match the configured key pair`),
+      ...(testnet.length ? [{ code: 'TESTNET_CONFIG', variables: testnet }] : []),
+      ...(insecureUrl.length ? [{ code: 'INSECURE_ENDPOINT', variables: insecureUrl }] : []),
+    ],
+    values: Object.fromEntries(fields.filter(field => !field.secret && !/SECRET|TOKEN|PASSWORD|DATABASE_URL|API_KEY/.test(field.name) && resolved[field.name] !== undefined)
       .map(field => [field.name, resolved[field.name]])),
     ok: [missing, placeholder, invalidUrl, testnet, insecureUrl, invalidNetwork, invalidKey, keyMismatch].every(items => items.length === 0),
     missing, placeholder, invalidUrl, testnet, insecureUrl, invalidNetwork, invalidKey, keyMismatch,

@@ -126,6 +126,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Load and validate app refs
+        timeout-minutes: 5
         id: refs
         env:
           DISPATCH_PAYLOAD: ${{ toJSON(github.event.client_payload) }}
@@ -325,11 +326,13 @@ jobs:
           exit "$status"
 
       - name: Install cosign
+        timeout-minutes: 5
         uses: sigstore/cosign-installer@v3
 
       # #156: an unsigned image, an unrecognised signing identity or an
       # unpinned tag must stop the deploy before kubectl apply.
       - name: Verify image signatures before apply
+        timeout-minutes: 5
         env:
           COSIGN_IDENTITY: ${{ vars.COSIGN_IDENTITY }}
           COSIGN_OIDC_ISSUER: ${{ vars.COSIGN_OIDC_ISSUER }}
@@ -604,6 +607,7 @@ jobs:
       # summary so reviewers can see environment, sources, digests and a run
       # link without opening logs, and without exposing credentials.
       - name: Publish deployment summary
+        timeout-minutes: 5
         if: success()
         env:
           DEPLOY_ENV: ${{ env.DEPLOY_ENV }}
@@ -643,6 +647,7 @@ jobs:
         run: bash scripts/collect-diagnostics.sh "$NAMESPACE"
 
       - name: Upload failure diagnostics
+        timeout-minutes: 5
         if: failure()
         uses: actions/upload-artifact@v4
         with:

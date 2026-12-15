@@ -384,12 +384,12 @@ jobs:
         # Extracts every dashboard expression and checks the referenced metric
         # names/labels against the shared fixture set used by the alert tests.
         # Renamed or absent series fail the job; expected empty-state behavior
-        # is documented in docs/monitoring.md.
-        run: python3 monitoring/tests/grafana_promql_test.py monitoring/grafana-dashboard.json monitoring/tests/metric-fixtures.yml
+        # is documented in docs/MONITORING.md.
+        run: python3 monitoring/tests/grafana_promql_test.py monitoring/grafana-dashboard.json monitoring/tests/metric-fixtures.json
       - name: Verify monitoring retention flags and disk budgets
         # Asserts the Compose monitoring services apply explicit retention
         # flags and that the documented volume budgets match the compose file.
-        run: python3 monitoring/tests/retention_budget_test.py docker-compose.yml docs/monitoring.md
+        run: python3 monitoring/tests/retention_budget_test.py docker-compose.yml docs/MONITORING.md
 
   monitoring-drill:
     name: Synthetic alert delivery drill

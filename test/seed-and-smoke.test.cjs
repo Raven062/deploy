@@ -207,7 +207,7 @@ test('06-smoke-test.js exits 1 when paywall does not return 402', () => {
 
 test('06-smoke-test.js fails when health returns HTTP 200 with degraded status', () => {
   const scenario = smokeScenario();
-  scenario[0] = { status: 200, json: { status: 'degraded' } };
+  scenario[1] = { status: 200, json: { status: 'degraded' } };
   const { status, stdout, stderr } = runWithStub(SMOKE_SCRIPT, scenario);
 
   assert.equal(status, 1);
@@ -218,7 +218,7 @@ test('06-smoke-test.js fails when health returns HTTP 200 with degraded status',
 
 test('06-smoke-test.js fails when health returns HTTP 200 with malformed payload', () => {
   const scenario = smokeScenario();
-  scenario[0] = { status: 200, json: { ok: true } };
+  scenario[1] = { status: 200, json: { ok: true } };
   const { status, stdout, stderr } = runWithStub(SMOKE_SCRIPT, scenario);
 
   assert.equal(status, 1);
@@ -228,7 +228,7 @@ test('06-smoke-test.js fails when health returns HTTP 200 with malformed payload
 
 test('06-smoke-test.js fails when registry counts are malformed', () => {
   const scenario = smokeScenario();
-  scenario[7] = { status: 200, json: { resources: 'many', publishers: 2, network: 'testnet' } };
+  scenario[2] = { status: 200, json: { resourceCount: 'many', publishers: 2, network: 'testnet' } };
   const { status, stdout, stderr } = runWithStub(SMOKE_SCRIPT, scenario);
 
   assert.equal(status, 1);
@@ -238,7 +238,7 @@ test('06-smoke-test.js fails when registry counts are malformed', () => {
 
 test('06-smoke-test.js fails when registry network is incompatible', () => {
   const scenario = smokeScenario();
-  scenario[7] = { status: 200, json: { resources: 2, publishers: 2, network: 'mainnet' } };
+  scenario[2] = { status: 200, json: { resourceCount: 2, publishers: 2, network: 'mainnet' } };
   const { status, stdout, stderr } = runWithStub(SMOKE_SCRIPT, scenario, {
     EXPECTED_NETWORK: 'testnet',
   });

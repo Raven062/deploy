@@ -1,0 +1,50 @@
+[
+  {
+    "series": "http_requests_total{status=\"500\",route=\"/health\",method=\"GET\"}",
+    "values": "0+60x10"
+  },
+  {
+    "series": "up{job=\"backend\"}",
+    "values": "0+60x10"
+  },
+  {
+    "series": "build_info{job=\"backend\"}",
+    "values": "0+60x10"
+  },
+  {
+    "series": "db_pool_connections{state=\"active\"}",
+    "values": "0+60x10"
+  },
+  {
+    "series": "db_pool_connections{state=\"idle\"}",
+    "values": "0+60x10"
+  },
+  {
+    "series": "db_pool_connections{state=\"waiting\"}",
+    "values": "0+60x10"
+  },
+  {
+    "series": "x402_payments_total{status=\"failure\"}",
+    "values": "0+60x10"
+  },
+  {
+    "series": "x402_payments_total{status=\"success\"}",
+    "values": "0+60x10"
+  },
+  {
+    "series": "db_query_duration_seconds_bucket{le=\"1\"}",
+    "values": "0+60x10"
+  },
+  {
+    "series": "db_query_duration_seconds_bucket{le=\"+Inf\"}",
+    "values": "0+60x10"
+  },
+  {
+    "series": "http_request_duration_seconds_bucket{le=\"1\"}",
+    "values": "0+60x10"
+  },
+  {
+    "series": "http_request_duration_seconds_bucket{le=\"+Inf\"}",
+    "values": "0+60x10"
+  }
+]

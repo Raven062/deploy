@@ -34,7 +34,7 @@
 import { parseFrontendConfig } from "./frontend-config.js";
 
 function parseArgs(argv) {
-  const opts = { base: null, frontendUrl: null, reportPath: null };
+  const opts = { base: null, frontendUrl: process.env.FRONTEND_URL || null, reportPath: process.env.SMOKE_REPORT_PATH || null };
   const rest = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
