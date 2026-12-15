@@ -114,7 +114,7 @@ function isBlank(value) {
  * Supported Stellar network identifiers. Values are compared case-insensitively.
  * @type {string[]}
  */
-const SUPPORTED_NETWORKS = ['testnet', 'mainnet'];
+const SUPPORTED_NETWORKS = ['testnet', 'mainnet', 'futurenet', 'standalone'];
 
 /**
  * Field kinds that receive StrKey validation.
@@ -423,7 +423,7 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
     }
     if (spec.name === 'STELLAR_NETWORK') {
       if (!SUPPORTED_NETWORKS.includes(value)) invalidNetwork.push(spec.name);
-      if (strict && /testnet/i.test(value)) testnet.push(spec.name);
+      if (strict && value !== 'mainnet') testnet.push(spec.name);
     }
     const strKeyKind = STRKEY_FIELDS[spec.name];
     if (strKeyKind && !isValidStrKey(value, strKeyKind)) invalidKey.push(spec.name);
@@ -456,7 +456,7 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
   return {
     invalidStrKey: invalidKey,
     errors: [
-      ...invalidNetwork.map(name => `${name} must be testnet or mainnet`),
+      ...invalidNetwork.map(name => `${name} must be one of ${SUPPORTED_NETWORKS.join(", ")}`),
       ...invalidKey.map(name => `${name} has an invalid checksum or encoding`),
       ...keyMismatch.map(name => `${name} does not match the configured key pair`),
       ...(testnet.length ? [{ code: 'TESTNET_CONFIG', variables: testnet }] : []),

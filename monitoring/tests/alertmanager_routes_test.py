@@ -13,10 +13,10 @@ for rule in config["inhibit_rules"]:
     assert 'severity="critical"' in rule["source_matchers"]
     assert "alertname" in rule["equal"]
 for labels, receivers in [
-    (["severity=critical"], ["email-critical", "pagerduty-critical"]),
+    (["severity=critical"], ["pagerduty-critical", "email-critical"]),
     (["severity=warning"], ["slack-warning"]),
     (["severity=drill"], ["drill-receiver"]),
     (["severity=critical", "drill=true"], ["drill-receiver"]),
 ]:
     subprocess.run(["amtool", "config", "routes", "test", "--config.file=" + path,
-                    "--verify.receivers=" + ",".join(receivers), *labels], check=True)
+                    *["--verify.receivers=" + name for name in receivers], *labels], check=True)

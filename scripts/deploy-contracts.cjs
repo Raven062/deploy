@@ -108,13 +108,7 @@ const DEFAULT_CONFIRM_TIMEOUT_MS = 120_000; // 2 minutes
 // CLI argument parsing
 // ---------------------------------------------------------------------------
 
-function parsePositiveInt(value, flagName) {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < 0) {
-    throw new Error(`${flagName} requires a non-negative integer (got: ${value})`);
-  }
-  return parsed;
-}
+
 
 function parseArgs(argv) {
   const args = {
@@ -243,6 +237,9 @@ function parseArgs(argv) {
     throw new Error(`Invalid --ttl-fail-mode value: ${args.ttlFailMode} (expected warn|fail)`);
   }
 
+  if (args.maxFee !== null) args.maxFee = parseStroopLimit(args.maxFee, null, '--max-fee');
+  if (args.maxTotalFee !== null) args.maxTotalFee = parseStroopLimit(args.maxTotalFee, null, '--max-total-fee');
+  if (args.confirmTimeoutMs !== null) args.confirmTimeoutMs = parsePositiveInt(args.confirmTimeoutMs, null, '--confirm-timeout');
   return args;
 }
 
@@ -393,11 +390,12 @@ function parseStroopLimit(raw, fallback, name) {
 }
 
 function parsePositiveInt(raw, fallback, name) {
+  if (name === undefined) name = fallback;
   if (raw === undefined || raw === null || raw === '') {
     return fallback;
   }
   const value = String(raw).trim();
-  if (!/^\d+$/.test(value) || Number(value) <= 0) {
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0) {
     throw new Error(`${name} must be a positive integer number of milliseconds, got: ${raw}`);
   }
   return Number(value);
@@ -483,7 +481,7 @@ function validateManifest(manifest, contracts) {
   const problems = [];
 
   for (const contract of contracts) {
-    const expected = manifest.entries.get(path.basename(contract.wasmFile));
+    const expected = manifest.entries.get(path.basename(contract.wasmFile || contract.wasm));
     if (!expected) {
       problems.push(`"${contract.name}" (${contract.wasmFile}) is missing from the build manifest`);
       continue;
@@ -537,8 +535,7 @@ function isProcessAlive(pid) {
  * Fails fast when another live deployment holds the lock. Stale locks (dead
  * PID or older than LOCK_STALE_MS) are reclaimed.
  */
-function acquireLock(network, publicKey) {
-  const file = lockFilePath(network, publicKey);
+function acquireLock(network, publicKey, file = lockFilePath(network, publicKey)) {
   const payload = JSON.stringify({
     pid: process.pid,
     hostname: os.hostname(),
@@ -566,12 +563,13 @@ function acquireLock(network, publicKey) {
 
       const age = existing && existing.timestamp ? Date.now() - Date.parse(existing.timestamp) : Infinity;
       const alive = existing ? isProcessAlive(existing.pid) : false;
-      const stale = !existing || !alive || age > LOCK_STALE_MS;
+      const stale = existing && existing.hostname === os.hostname() && !alive &&
+        Number.isInteger(existing.pid) && existing.pid > 0 && age > LOCK_STALE_MS;
 
       if (!stale) {
         throw new Error(
           `Another deployment holds the lock for ${network} / ${publicKey} ` +
-            `(pid ${existing.pid}, host ${existing.hostname || 'unknown'}, since ${existing.timestamp}). ` +
+            `(pid ${existing?.pid}, host ${existing?.hostname || 'unknown'}, since ${existing?.timestamp}). ` +
             `Wait for it to finish or remove ${file} if it is stale.`
         );
       }
@@ -780,8 +778,8 @@ async function submitTransaction({
   keypair,
   dryRun,
   label,
-  maxFee,
-  maxTotalFee,
+  maxFee = DEFAULT_MAX_FEE_STROOPS,
+  maxTotalFee = DEFAULT_MAX_TOTAL_FEE_STROOPS,
   feeTracker,
   confirmTimeoutMs,
 }) {
@@ -1047,7 +1045,7 @@ async function fetchOnChainWasmHash(server, contractId) {
   );
   if (!ledgerEntries || !ledgerEntries.val) return null;
 
-  const executable = ledgerEntries.val.value?.executable;
+  const executable = ledgerEntries.val.value?.val?.value?.executable;
   const wasmHash = executable?.wasmHash ?? executable?.value?.();
   if (!wasmHash) return null;
   return Buffer.from(wasmHash).toString('hex');
@@ -1113,25 +1111,22 @@ function readLiveUntilLedgerSeq(entry) {
   return Number(raw.toString());
 }
 
-async function fetchTtlForEntry({ server, key, durability, label }) {
+async function fetchTtlForEntry({ server, contractId, wasmHash, label }) {
   let entry;
-  try {
-    entry = await server.getContractData(key, durability);
-  } catch (err) {
-    log.warn(`Unable to read ${label} ledger entry: ${err.message}`);
-    return null;
+  if (wasmHash) {
+    const key = xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({
+      hash: Buffer.from(wasmHash, 'hex'),
+    }));
+    const result = await server.getLedgerEntries(key);
+    entry = result.entries?.[0];
+  } else {
+    entry = await server.getContractData(contractId, xdr.ScVal.scvLedgerKeyContractInstance(), rpc.Durability.Persistent);
   }
-  if (!entry) {
-    log.warn(`No ${label} ledger entry found`);
-    return null;
-  }
-  const liveUntilLedgerSeq = readLiveUntilLedgerSeq(entry);
-  if (liveUntilLedgerSeq === null) {
-    log.warn(`No liveUntilLedgerSeq reported for ${label} ledger entry`);
-    return null;
-  }
-  return liveUntilLedgerSeq;
+  const until = readLiveUntilLedgerSeq(entry);
+  if (!Number.isSafeInteger(until)) throw new Error(label + ' not found, expired or missing TTL');
+  return until;
 }
+
 
 /**
  * Inspect the remaining TTL of a deployed contract's instance and code entries.
@@ -1153,6 +1148,9 @@ async function inspectContractTtl({
   minInstanceTtl = DEFAULT_MIN_INSTANCE_TTL_LEDGERS,
   minCodeTtl = DEFAULT_MIN_CODE_TTL_LEDGERS,
   hardFloor = DEFAULT_TTL_HARD_FLOOR_LEDGERS,
+  failOnHardFloor = true,
+  info = log.info,
+  warn = log.warn,
   dryRun = false,
 }) {
   log.step(`Inspecting TTL for "${contractName}"`);
@@ -1168,8 +1166,7 @@ async function inspectContractTtl({
 
   const instanceLiveUntil = await fetchTtlForEntry({
     server,
-    key: xdr.ScVal.scvLedgerKeyContractInstance(),
-    durability: rpc.Durability.Persistent,
+    contractId,
     label: `"${contractName}" instance`,
   });
 
@@ -1177,8 +1174,7 @@ async function inspectContractTtl({
   if (wasmHash) {
     codeLiveUntil = await fetchTtlForEntry({
       server,
-      key: xdr.ScVal.scvLedgerKeyContractCode(Buffer.from(wasmHash, 'hex')),
-      durability: rpc.Durability.Persistent,
+      wasmHash,
       label: `"${contractName}" code`,
     });
   } else {
@@ -1191,12 +1187,12 @@ async function inspectContractTtl({
     }
     const remainingTtl = liveUntilLedger - currentLedger;
     const belowMinimum = remainingTtl < minTtl;
-    log.info(
+    info(
       `${label}: liveUntilLedger=${liveUntilLedger}, remainingTtl=${remainingTtl} ledgers ` +
         `(minimum ${minTtl})`
     );
     if (belowMinimum) {
-      log.warn(
+      warn(
         `${label} remaining TTL (${remainingTtl} ledgers) is below the configured minimum (${minTtl} ledgers).`
       );
     } else {
@@ -1212,6 +1208,7 @@ async function inspectContractTtl({
     (instance.remainingTtl !== null && instance.remainingTtl < hardFloor) ||
     (code.remainingTtl !== null && code.remainingTtl < hardFloor);
 
+  if (belowHardFloor && failOnHardFloor) throw new Error(`${contractName} TTL below the hard floor of ${hardFloor} ledgers`);
   if (belowHardFloor) {
     log.warn(
       `"${contractName}" remaining TTL is below the hard floor of ${hardFloor} ledgers. ` +
@@ -1283,7 +1280,7 @@ function writeContractIds(contractIds, network, dryRun) {
   log.ok(`Wrote contract IDs to ${CONTRACT_IDS_FILE}`);
 }
 
-function writeDeploymentRecord(
+function buildDeploymentRecord(
   contractIds,
   network,
   adminAddress,
@@ -1293,7 +1290,7 @@ function writeDeploymentRecord(
   hashes = {},
   ttlObservations = {}
 ) {
-  log.step('Writing deployment record');
+
 
   const contractRecords = {};
   for (const [name, id] of Object.entries(contractIds)) {
@@ -1316,6 +1313,13 @@ function writeDeploymentRecord(
     gitRef: process.env.GIT_REF || null,
   };
 
+  return deploymentJson;
+}
+
+function writeDeploymentRecord(...args) {
+  const network = args[1];
+  const dryRun = args[5];
+  const deploymentJson = buildDeploymentRecord(...args);
   const recordFile = path.join(ROOT_DIR, `deployment-record-${network}-${Date.now()}.json`);
   const content = JSON.stringify(deploymentJson, null, 2) + '\n';
 
@@ -1334,15 +1338,18 @@ function writeDeploymentRecord(
  * Re-read a deployment record, fetch current on-chain executable hashes and
  * compare them to the recorded values. Returns { ok, mismatches }.
  */
-async function verifyDeploymentRecord({ server, recordPath }) {
+async function verifyDeploymentRecord({ server, recordPath, record }) {
   log.step('Verifying deployment record against on-chain state');
 
+  if (!record) {
   const resolved = path.resolve(recordPath);
   if (!fs.existsSync(resolved)) {
     throw new Error(`Deployment record not found: ${resolved}`);
   }
-  const record = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+  record = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+  }
   const recorded = record.contractHashes || {};
+  if (!Object.keys(record.contracts || {}).length) throw new Error("Empty deployment record");
   const mismatches = [];
 
   for (const [name, id] of Object.entries(record.contracts || {})) {
@@ -1356,7 +1363,7 @@ async function verifyDeploymentRecord({ server, recordPath }) {
     }
 
     if (!expected) {
-      log.warn(`${name} (${id}): no recorded on-chain hash to compare`);
+      mismatches.push(`${name} (${id}): no recorded on-chain hash to compare`);
       continue;
     }
     if (actual !== expected) {
@@ -1522,7 +1529,6 @@ async function runDeployment({
 
   // TTL observations keyed by contract name, recorded in the deployment record.
   const ttlObservations = {};
-  const wasmHashes = {};
   let ttlHardFloorBreached = false;
 
   const recordTtl = async (contractName, contractId, wasmHash) => {
@@ -1533,6 +1539,7 @@ async function runDeployment({
       wasmHash,
       minInstanceTtl,
       minCodeTtl,
+      failOnHardFloor: false,
       dryRun: args.dryRun,
     });
     if (observation) {
@@ -1545,7 +1552,10 @@ async function runDeployment({
 
   // Inspect TTL for resumed contracts too.
   for (const [contractName, contractId] of Object.entries(existingIds)) {
-    await recordTtl(contractName, contractId, wasmHashes[contractName]);
+    const onChainHash = await fetchOnChainWasmHash(server, contractId);
+    if (!onChainHash) throw new Error('Missing executable hash for ' + contractName);
+    hashes[contractName] = { onChainHash };
+    await recordTtl(contractName, contractId, onChainHash);
   }
 
   const contractsToDeploy = contracts.filter((c) => !existingIds[c.name]);
@@ -1571,7 +1581,6 @@ async function runDeployment({
       feeTracker,
       confirmTimeoutMs,
     });
-    wasmHashes[contract.name] = wasmHash;
 
     const contractId = await deployContract({
       server,
@@ -1613,8 +1622,8 @@ async function runDeployment({
     let onChainHash = null;
     if (!args.dryRun) {
       onChainHash = await fetchOnChainWasmHash(server, contractId);
-      if (onChainHash && onChainHash !== artifactHash) {
-        log.warn(
+      if (onChainHash !== artifactHash) {
+        throw new Error(
           `On-chain executable hash for "${contract.name}" (${onChainHash}) differs from local artifact (${artifactHash})`
         );
       }
@@ -1632,8 +1641,8 @@ async function runDeployment({
     keypair.publicKey(),
     {},
     args.dryRun,
-    ttlObservations,
-    hashes
+    hashes,
+    ttlObservations
   );
 
   log.step('Deployment complete');
@@ -1687,6 +1696,7 @@ module.exports = {
   loadExistingContractIds,
   writeContractIds,
   writeDeploymentRecord,
+  buildDeploymentRecord,
   DEFAULT_MAX_FEE_STROOPS,
   DEFAULT_MAX_TOTAL_FEE_STROOPS,
   DEFAULT_CONFIRM_TIMEOUT_MS,

@@ -127,29 +127,29 @@ test('updateEnvFile updates aliases, appends canonical keys, keeps other lines',
 
 test('deploy parseArgs understands --network, --wasm-dir, --yes, --dry-run', () => {
   const args = deploy.parseArgs(['--network=testnet', '--wasm-dir', '/w', '--yes', '--dry-run']);
-  assert.deepEqual(args, { network: 'testnet', wasmDir: '/w', yes: true, dryRun: true });
+  assert.deepEqual(args, { ...deploy.parseArgs([]), network: 'testnet', wasmDir: '/w', yes: true, dryRun: true });
   assert.throws(() => deploy.parseArgs(['--network', 'moonnet']), /Invalid --network/);
   assert.throws(() => deploy.parseArgs(['--bogus']), /Unknown argument/);
 });
 
 test('deploy parseArgs accepts fee ceiling and timeout flags', () => {
   const args = deploy.parseArgs([
-    '--max-fee',
+    '--max-total-fee',
     '5000000',
-    '--max-tx-fee=1000000',
-    '--timeout',
+    '--max-fee=1000000',
+    '--confirm-timeout',
     '120',
   ]);
-  assert.equal(args.maxFee, 5000000);
-  assert.equal(args.maxTxFee, 1000000);
-  assert.equal(args.timeout, 120);
+  assert.equal(args.maxTotalFee, 5000000n);
+  assert.equal(args.maxFee, 1000000n);
+  assert.equal(args.confirmTimeoutMs, 120);
 
   // Invalid values are rejected.
   assert.throws(() => deploy.parseArgs(['--max-fee', 'abc']), /--max-fee/);
   assert.throws(() => deploy.parseArgs(['--max-fee', '-1']), /--max-fee/);
-  assert.throws(() => deploy.parseArgs(['--max-tx-fee', '0']), /--max-tx-fee/);
-  assert.throws(() => deploy.parseArgs(['--timeout', 'nope']), /--timeout/);
-  assert.throws(() => deploy.parseArgs(['--timeout', '0']), /--timeout/);
+  assert.throws(() => deploy.parseArgs(['--max-total-fee', '-1']), /--max-total-fee/);
+  assert.throws(() => deploy.parseArgs(['--confirm-timeout', 'nope']), /--confirm-timeout/);
+  assert.throws(() => deploy.parseArgs(['--confirm-timeout', '0']), /--confirm-timeout/);
 });
 
 test('deploy submitTransaction aborts before signing when the fee exceeds the ceiling', async () => {
@@ -179,7 +179,7 @@ test('deploy submitTransaction aborts before signing when the fee exceeds the ce
         networkPassphrase: 'Test SDF Network ; September 2015',
         dryRun: false,
         label: 'fee-ceiling-tx',
-        maxTxFee: 5000000,
+        maxFee: 5000000n,
       }),
     /fee/i
   );
@@ -227,12 +227,7 @@ test('deploy pollTransaction surfaces the hash when the deadline elapses', async
 
   await assert.rejects(
     () =>
-      deploy.pollTransaction({
-        server,
-        hash: 'pendinghash456',
-        deadlineMs: 50,
-        intervalMs: 10,
-      }),
+      deploy.pollTransaction(server, 'pendinghash456', { timeoutMs: 50, intervalMs: 10 }),
     /pendinghash456/
   );
 });
@@ -324,6 +319,7 @@ test('deploy submitTransaction and pollTransaction handle mocked RPC responses',
   const mockTx = {};
   const mockServer = {
     prepareTransaction: async () => ({
+      fee: '10000',
       sign: () => {
         signed = true;
       },
@@ -394,7 +390,7 @@ test('inspectContractTtl reports remaining TTL and warns below the minimum', asy
   const server = {
     getLatestLedger: async () => ({ sequence: latestLedger }),
     getContractData: async () => makeEntry(instanceLiveUntil),
-    getContractCodeLedgerEntry: async () => makeEntry(codeLiveUntil),
+    getLedgerEntries: async () => ({ entries: [makeEntry(codeLiveUntil)] }),
   };
 
   const logs = [];
@@ -403,17 +399,18 @@ test('inspectContractTtl reports remaining TTL and warns below the minimum', asy
     server,
     contractId: VALID_ID,
     contractName: 'test-contract',
-    minTtlLedgers: 1000,
-    hardFloorLedgers: 100,
-    log: (msg) => logs.push(msg),
+    wasmHash: 'a'.repeat(64),
+    minInstanceTtl: 1000, minCodeTtl: 1000,
+    hardFloor: 100,
+    info: (msg) => logs.push(msg),
     warn: (msg) => warnings.push(msg),
   });
 
-  assert.equal(result.latestLedger, latestLedger);
-  assert.equal(result.instance.liveUntilLedgerSeq, instanceLiveUntil);
-  assert.equal(result.instance.remaining, 5000);
-  assert.equal(result.code.liveUntilLedgerSeq, codeLiveUntil);
-  assert.equal(result.code.remaining, 200);
+  assert.equal(result.currentLedger, latestLedger);
+  assert.equal(result.instance.liveUntilLedger, instanceLiveUntil);
+  assert.equal(result.instance.remainingTtl, 5000);
+  assert.equal(result.code.liveUntilLedger, codeLiveUntil);
+  assert.equal(result.code.remainingTtl, 200);
 
   // Observed ledger values are logged.
   const joined = logs.join('\n');
@@ -431,7 +428,7 @@ test('inspectContractTtl fails when TTL is below the hard floor', async () => {
   const server = {
     getLatestLedger: async () => ({ sequence: latestLedger }),
     getContractData: async () => ({ liveUntilLedgerSeq: latestLedger + 10 }),
-    getContractCodeLedgerEntry: async () => ({ liveUntilLedgerSeq: latestLedger + 5000 }),
+    getLedgerEntries: async () => ({ entries: [{ liveUntilLedgerSeq: latestLedger + 5000 }] }),
   };
 
   await assert.rejects(
@@ -440,8 +437,9 @@ test('inspectContractTtl fails when TTL is below the hard floor', async () => {
         server,
         contractId: VALID_ID,
         contractName: 'test-contract',
-        minTtlLedgers: 1000,
-        hardFloorLedgers: 100,
+        wasmHash: 'a'.repeat(64),
+    minInstanceTtl: 1000, minCodeTtl: 1000,
+        hardFloor: 100,
         log: () => {},
         warn: () => {},
       }),
@@ -462,8 +460,9 @@ test('inspectContractTtl treats missing ledger entries as expired', async () => 
         server,
         contractId: VALID_ID,
         contractName: 'test-contract',
-        minTtlLedgers: 1000,
-        hardFloorLedgers: 100,
+        wasmHash: 'a'.repeat(64),
+    minInstanceTtl: 1000, minCodeTtl: 1000,
+        hardFloor: 100,
         log: () => {},
         warn: () => {},
       }),
@@ -472,41 +471,24 @@ test('inspectContractTtl treats missing ledger entries as expired', async () => 
 });
 
 test('deployment record includes observed TTL values', () => {
-  const record = deploy.buildDeploymentRecord({
-    network: 'testnet',
-    contractName: 'vault-registry',
-    contractId: VALID_ID,
-    wasmHash: 'abc123',
-    ttl: {
-      latestLedger: 1000,
-      instance: { liveUntilLedgerSeq: 6000, remaining: 5000 },
-      code: { liveUntilLedgerSeq: 1200, remaining: 200 },
-    },
-  });
-
-  assert.equal(record.ttl.latestLedger, 1000);
-  assert.equal(record.ttl.instance.liveUntilLedgerSeq, 6000);
-  assert.equal(record.ttl.instance.remaining, 5000);
-  assert.equal(record.ttl.code.liveUntilLedgerSeq, 1200);
-  assert.equal(record.ttl.code.remaining, 200);
+  const ttl = {
+    currentLedger: 1000,
+    instance: { liveUntilLedger: 6000, remainingTtl: 5000 },
+    code: { liveUntilLedger: 1200, remainingTtl: 200 },
+  };
+  const record = deploy.buildDeploymentRecord({ vault: VALID_ID }, 'testnet', null,
+    Keypair.random().publicKey(), {}, false, {}, { vault: ttl });
+  assert.deepEqual(record.ttl.vault, ttl);
 });
 
-test('deploy parseArgs understands --manifest, --plan, --record and --lock', () => {
-  const args = deploy.parseArgs([
-    '--network=testnet',
-    '--manifest',
-    'build.json',
-    '--plan',
-    '--record',
-    'rec.json',
-    '--lock',
-    'lockfile',
-  ]);
+test('deploy parseArgs distinguishes a read-only plan from record verification', () => {
+  const args = deploy.parseArgs(['--network=testnet', '--manifest', 'build.json', '--plan']);
   assert.equal(args.network, 'testnet');
   assert.equal(args.manifest, 'build.json');
   assert.equal(args.plan, true);
-  assert.equal(args.record, 'rec.json');
-  assert.equal(args.lock, 'lockfile');
+  assert.equal(args.dryRun, true);
+  assert.equal(deploy.parseArgs(['--verify-record', 'rec.json']).verifyRecord, 'rec.json');
+  assert.throws(() => deploy.parseArgs(['--lock', 'custom']), /Unknown argument/);
 });
 
 test('deploy loadManifest and validateArtifactChecksums accept matching checksums', () => {
@@ -523,12 +505,12 @@ test('deploy loadManifest and validateArtifactChecksums accept matching checksum
     );
 
     const manifest = deploy.loadManifest(manifestPath);
-    assert.equal(manifest['vault_registry.wasm'], hash);
+    assert.equal(manifest.entries.get('vault_registry.wasm'), hash);
 
     const contracts = [{ name: 'vault-registry', wasm: wasmPath }];
-    const result = deploy.validateArtifactChecksums(contracts, manifest);
+    const result = Object.entries(deploy.validateManifest(manifest, contracts));
     assert.equal(result.length, 1);
-    assert.equal(result[0].artifactHash, hash);
+    assert.equal(result[0][1], hash);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -539,16 +521,16 @@ test('deploy validateArtifactChecksums fails on a modified artifact before signi
   try {
     const wasmPath = path.join(dir, 'vault_registry.wasm');
     fs.writeFileSync(wasmPath, Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01]));
-    const manifest = { 'vault_registry.wasm': 'deadbeef'.repeat(8) };
+    const manifest = { entries: new Map([['vault_registry.wasm', 'deadbeef'.repeat(8)]]) };
 
     assert.throws(
-      () => deploy.validateArtifactChecksums([{ name: 'vault-registry', wasm: wasmPath }], manifest),
+      () => deploy.validateManifest(manifest, [{ name: 'vault-registry', wasm: wasmPath }]),
       /checksum mismatch/i
     );
 
     // A missing manifest entry is also a failure.
     assert.throws(
-      () => deploy.validateArtifactChecksums([{ name: 'vault-registry', wasm: wasmPath }], {}),
+      () => deploy.validateManifest({ entries: new Map() }, [{ name: 'vault-registry', wasm: wasmPath }]),
       /missing.*manifest|manifest.*missing/i
     );
 
@@ -585,46 +567,27 @@ test('deploy validateArtifactChecksums fails on a modified artifact before signi
 });
 
 test('deploy buildDeploymentRecord records artifact and on-chain hashes', () => {
-  const record = deploy.buildDeploymentRecord({
-    network: 'testnet',
-    signer: Keypair.random().publicKey(),
-    contracts: [
-      {
-        name: 'vault-registry',
-        contractId: VALID_ID,
-        artifactHash: 'a'.repeat(64),
-        onChainHash: 'a'.repeat(64),
-      },
-    ],
-  });
+  const record = deploy.buildDeploymentRecord({ vault: VALID_ID }, 'testnet', null,
+    Keypair.random().publicKey(), {}, false,
+    { vault: { artifactHash: 'a'.repeat(64), onChainHash: 'a'.repeat(64) } });
   assert.equal(record.network, 'testnet');
-  assert.equal(record.contracts[0].artifactHash, 'a'.repeat(64));
-  assert.equal(record.contracts[0].onChainHash, 'a'.repeat(64));
-  assert.equal(record.contracts[0].contractId, VALID_ID);
+  assert.equal(record.contractHashes.vault.artifactHash, 'a'.repeat(64));
+  assert.equal(record.contractHashes.vault.onChainHash, 'a'.repeat(64));
+  assert.equal(record.contractHashes.vault.contractId, VALID_ID);
 });
 
 test('deploy verifyDeploymentRecord reports mismatches clearly', async () => {
-  const record = {
-    network: 'testnet',
-    contracts: [
-      { name: 'vault-registry', contractId: VALID_ID, artifactHash: 'a'.repeat(64), onChainHash: 'a'.repeat(64) },
-    ],
-  };
-
-  const matchingServer = {
-    getContractWasmByContractId: async () => Buffer.from('a'.repeat(64)),
-    getContractData: async () => ({ val: { value: { value: { value: { storage: [] } } } } }),
-  };
-  const ok = await deploy.verifyDeploymentRecord({ server: matchingServer, record });
+  const record = { contracts: { vault: VALID_ID }, contractHashes: { vault: { onChainHash: 'a'.repeat(64) } } };
+  const server = (hex) => ({
+    getContractData: async () => ({
+      val: { value: { val: { value: { executable: { wasmHash: Buffer.from(hex, 'hex') } } } } },
+    }),
+  });
+  const ok = await deploy.verifyDeploymentRecord({ server: server('a'.repeat(64)), record });
   assert.equal(ok.mismatches.length, 0);
-
-  const mismatchedServer = {
-    getContractWasmByContractId: async () => Buffer.from('b'.repeat(64)),
-    getContractData: async () => ({ val: { value: { value: { value: { storage: [] } } } } }),
-  };
-  const bad = await deploy.verifyDeploymentRecord({ server: mismatchedServer, record });
+  const bad = await deploy.verifyDeploymentRecord({ server: server('b'.repeat(64)), record });
   assert.equal(bad.mismatches.length, 1);
-  assert.match(bad.mismatches[0].reason, /on-chain hash mismatch/i);
+  assert.match(bad.mismatches[0], /recorded .*on-chain/i);
 });
 
 test('deploy acquireLock prevents a concurrent deployment and handles stale locks', () => {
@@ -632,22 +595,22 @@ test('deploy acquireLock prevents a concurrent deployment and handles stale lock
   const lockPath = path.join(dir, 'deploy.lock');
   const signer = Keypair.random().publicKey();
   try {
-    const release = deploy.acquireLock({ lockPath, signer, network: 'testnet' });
+    const release = deploy.acquireLock('testnet', signer, lockPath);
     assert.throws(
-      () => deploy.acquireLock({ lockPath, signer, network: 'testnet' }),
-      /already in progress|locked/i
+      () => deploy.acquireLock('testnet', signer, lockPath),
+      /holds the lock/i
     );
-    release();
+    deploy.releaseLock(release);
     // After release a new lock can be acquired.
-    const release2 = deploy.acquireLock({ lockPath, signer, network: 'testnet' });
-    release2();
+    const release2 = deploy.acquireLock('testnet', signer, lockPath);
+    deploy.releaseLock(release2);
 
     // A stale lock (old mtime) is reclaimed.
-    fs.writeFileSync(lockPath, JSON.stringify({ signer, network: 'testnet', pid: 999999 }));
+    fs.writeFileSync(lockPath, JSON.stringify({ signer, network: 'testnet', pid: 999999, hostname: os.hostname(), timestamp: new Date(0).toISOString() }));
     const old = Date.now() / 1000 - 60 * 60 * 24;
     fs.utimesSync(lockPath, old, old);
-    const release3 = deploy.acquireLock({ lockPath, signer, network: 'testnet', staleMs: 1000 });
-    release3();
+    const release3 = deploy.acquireLock('testnet', signer, lockPath);
+    deploy.releaseLock(release3);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -678,7 +641,7 @@ test('deploy plan mode reports details without signing or submitting and masks s
       },
     };
 
-    const plan = await deploy.runPlan({
+    const plan = deploy.planDeployment({
       server: mockServer,
       keypair: kp,
       network: 'testnet',
@@ -687,10 +650,10 @@ test('deploy plan mode reports details without signing or submitting and masks s
     });
 
     assert.equal(plan.network, 'testnet');
-    assert.equal(plan.signer, kp.publicKey());
-    assert.equal(plan.contracts.length, contracts.length);
-    assert.ok(plan.contracts.every((c) => typeof c.artifactHash === 'string'));
-    assert.ok(plan.operations.length > 0);
+    assert.equal(plan.signerPublicKey, kp.publicKey());
+    assert.equal(plan.artifacts.length, contracts.length);
+    assert.ok(plan.artifacts.every((c) => typeof c.artifactHash === 'string'));
+    assert.ok(plan.plannedOperations.length > 0);
     assert.equal(signed, false);
     assert.equal(submitted, false);
 
