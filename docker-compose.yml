@@ -11,9 +11,8 @@
 #   cp .env.example .env
 #   docker compose up --build
 #
-# Postgres version: local dev runs Postgres 17 to match production (Supabase)
-# and the backup client version used in .github/workflows/backup.yml. Keep
-# these aligned so dumps taken from production restore cleanly into local dev.
+# Preserve the existing volume path explicitly across Postgres image changes.
+# Existing clusters still require a proper major-version upgrade.
 #
 # The monitoring stack (postgres-exporter, prometheus, alertmanager, grafana)
 # is optional and gated behind the `monitoring` profile. Start it with:
@@ -26,6 +25,7 @@ services:
     container_name: app_postgres
     restart: unless-stopped
     environment:
+      PGDATA: /var/lib/postgresql/data
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
       POSTGRES_DB: ${POSTGRES_DB:-app}
@@ -80,7 +80,7 @@ services:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/health || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 10

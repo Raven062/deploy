@@ -448,19 +448,54 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
-      - name: Prepare env
-        run: cp .env.example .env
+      - name: Generate isolated testnet credentials for this runner
+        run: |
+          node --input-type=module <<'JS'
+          import { Keypair } from '@stellar/stellar-sdk';
+          import { randomBytes } from 'node:crypto';
+          import { writeFileSync, appendFileSync } from 'node:fs';
+          const token = () => randomBytes(32).toString('hex');
+          const agent = Keypair.random();
+          const env = {
+            NODE_ENV: 'production', WORKERS_ENABLED: 'false',
+            POSTGRES_USER: 'postgres', POSTGRES_PASSWORD: token(), POSTGRES_DB: 'app',
+            STELLAR_NETWORK: 'testnet', SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
+            STELLAR_SECRET_KEY: agent.secret(), STELLAR_PUBLIC_KEY: agent.publicKey(),
+            PAY_TO: agent.publicKey(), AGENT_SECRET_KEY: agent.secret(),
+            REGISTRY_SECRET_KEY: Keypair.random().secret(),
+            REGISTRY_CONTRACT_ID: 'CAVRZVNX4IR2J2CGE7VLNCSSFTFJ56LDOQ6KU77KR5Z4MP3UZLAV6Q77',
+            SIGNING_SECRET_KEY: token(), WEBHOOK_ENCRYPTION_KEY: token(),
+            ADMIN_API_KEY: token(), OPENROUTER_API_KEY: token(),
+            SUPABASE_URL: 'https://ci.invalid', SUPABASE_SERVICE_KEY: token(), SUPABASE_ANON_KEY: token(),
+            BASE_URL: 'http://127.0.0.1:3000', WEB_APP_URL: 'http://127.0.0.1:8080'
+          };
+          for (const [key, value] of Object.entries(env)) {
+            if (/SECRET|PASSWORD|_KEY$/.test(key)) console.log('::add-mask::' + value);
+          }
+          writeFileSync('.env', Object.entries(env).map(([k,v]) => k+'='+v+'\n').join(''), {mode: 0o600});
+          appendFileSync(process.env.GITHUB_ENV, 'ADMIN_API_KEY='+env.ADMIN_API_KEY+'\nBACKEND_URL='+env.BASE_URL+'\n');
+          JS
       - name: Check env (compose)
-        # .env.example contains placeholder values; this is a best-effort check
-        # to ensure check-env.js runs. Failures are informational only in CI
-        # because secrets are not available in this job.
-        run: node scripts/check-env.js --target compose --env-file .env || true
-      - name: Start stack
+        run: node scripts/check-env.js --target compose --env-file .env
+      - name: Start stack and seed a catalog entry in the disposable database
         env:
           BACKEND_SRC: ./src/backend
           FRONTEND_SRC: ./src/frontend
           DEPLOY_DOCKERFILES_DIR: ../..
-        run: docker compose up -d --wait
+        run: |
+          docker compose up -d --wait --wait-timeout 180
+          docker compose exec -T postgres psql -U postgres -d app -v ON_ERROR_STOP=1 <<'SQL'
+          BEGIN;
+          INSERT INTO publishers (id, name, email, wallet_address, api_key_hash)
+          VALUES ('ci-publisher', 'CI publisher', 'ci@example.invalid',
+                  'GDEJJLXV2CNHF5HEGX34MU4G6L4PRVUAGD4ANF77ZDYTQJKSDSDYVVI6', md5(random()::text));
+          INSERT INTO resources (id, publisher_id, title, price, wallet_address, resource_type,
+                                 external_url, verification_status, listed, scan_status)
+          SELECT 'ci-resource', id, 'Smoke test', '1.00', wallet_address, 'link',
+                 'https://example.com/', 'verified', true, 'clean'
+          FROM publishers WHERE id = 'ci-publisher';
+          COMMIT;
+          SQL
       - name: Run smoke test
         # --report writes a machine-readable JSON report (check names, duration,
         # result and sanitized errors). The script still exits nonzero on any
