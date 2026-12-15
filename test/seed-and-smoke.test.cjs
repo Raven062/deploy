@@ -341,17 +341,7 @@ test('06-smoke-test.js rejects invalid SMOKE_READY_TIMEOUT_MS before any network
 test('06-smoke-test.js normalizes a root base URL without double slashes', () => {
   const { status, requested } = runWithStub(
     SMOKE_SCRIPT,
-    [
-      { status: 200, json: { status: 'healthy' } },
-      { status: 200, json: { status: 'healthy' } },
-      { status: 200, json: { resourceCount: 3 } },
-      { status: 200, json: { resources: [{ id: 'res-1' }, { id: 'res-2' }] } },
-      { status: 402, json: { error: 'Payment Required' } },
-      { status: 401, json: {} },
-      { status: 403, json: {} },
-      { status: 200, json: { resources: 2, publishers: 2 } },
-      { status: 200, text: '<html>Swagger</html>' },
-    ],
+    smokeScenario(),
     { BACKEND_URL: 'https://host/' }
   );
 
@@ -368,17 +358,7 @@ test('06-smoke-test.js normalizes a root base URL without double slashes', () =>
 test('06-smoke-test.js preserves an /api base path prefix', () => {
   const { status, requested } = runWithStub(
     SMOKE_SCRIPT,
-    [
-      { status: 200, json: { status: 'healthy' } },
-      { status: 200, json: { status: 'healthy' } },
-      { status: 200, json: { resourceCount: 3 } },
-      { status: 200, json: { resources: [{ id: 'res-1' }, { id: 'res-2' }] } },
-      { status: 402, json: { error: 'Payment Required' } },
-      { status: 401, json: {} },
-      { status: 403, json: {} },
-      { status: 200, json: { resources: 2, publishers: 2 } },
-      { status: 200, text: '<html>Swagger</html>' },
-    ],
+    smokeScenario(),
     { BACKEND_URL: 'https://host/api/' }
   );
 
@@ -424,21 +404,9 @@ test('06-smoke-test.js rejects missing and placeholder ADMIN_API_KEY before any 
 });
 
 test('06-smoke-test.js fails cross-origin redirect without forwarding X-Admin-Key', () => {
-  const { status, stderr, requested } = runWithStub(SMOKE_SCRIPT, [
-    { status: 200, json: { status: 'healthy' } },
-    { status: 200, json: { status: 'healthy' } },
-    { status: 200, json: { resourceCount: 3 } },
-    { status: 200, json: { resources: [{ id: 'res-1' }, { id: 'res-2' }] } },
-    { status: 402, json: { error: 'Payment Required' } },
-    {
-      status: 302,
-      headers: { location: 'https://evil.example.com/admin/stats' },
-      json: {},
-    },
-    { status: 403, json: {} },
-    { status: 200, json: { resources: 2, publishers: 2 } },
-    { status: 200, text: '<html>Swagger</html>' },
-  ]);
+  const scenario = smokeScenario();
+  scenario[7] = { status: 302, headers: { location: 'https://evil.example.com/admin/stats' } };
+  const { status, stderr, requested } = runWithStub(SMOKE_SCRIPT, scenario);
 
   assert.equal(status, 1);
   assert.match(stderr, /redirect/i);

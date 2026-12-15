@@ -169,13 +169,13 @@ async function check(label, fn) {
     const durationMs = Date.now() - startedAt;
     console.log(`  ✅ ${label}${result ? `  →  ${result}` : ""}`);
     passed++;
-    reportEntries.push({ name: label, durationMs, status: "passed", result: result ?? null, error: null });
+    reportEntries.push({ name: label, durationMs, ok: true, status: "passed", result: result ?? null, error: null });
   } catch (err) {
     const durationMs = Date.now() - startedAt;
     const message = sanitize(err?.message ?? err);
     console.error(`  ❌ ${label}  →  ${message}`);
     failed++;
-    reportEntries.push({ name: label, durationMs, status: "failed", result: null, error: message });
+    reportEntries.push({ name: label, durationMs, ok: false, status: "failed", result: null, error: message });
   }
 }
 

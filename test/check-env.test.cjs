@@ -434,13 +434,14 @@ test('validateEnv preserves valid values that intentionally contain internal spa
 
 test('run reports unsupported STELLAR_NETWORK without leaking secrets', async () => {
   const keypair = Keypair.random();
+  const { run } = await checkEnv;
   const { result, errors } = withEnv(
     {
       STELLAR_NETWORK: 'devnet',
       STELLAR_PUBLIC_KEY: keypair.publicKey(),
       STELLAR_SECRET_KEY: keypair.secret(),
     },
-    () => captureConsole(() => checkEnv.then((mod) => mod.run(['--target=compose'])))
+    () => captureConsole(() => run(['--target=compose']))
   );
   const code = await result;
   assert.equal(code, 1);

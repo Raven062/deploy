@@ -414,7 +414,8 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
         const url = new URL(value);
         if (!allowedProtocols.includes(url.protocol) || !url.hostname) {
           invalidUrl.push(spec.name);
-        } else if (strict && url.protocol === 'http:' && !isLocalHost(url.hostname)) {
+        }
+        if (strict && url.protocol === 'http:' && !isLocalHost(url.hostname)) {
           insecureUrl.push(spec.name);
         }
       } catch {
