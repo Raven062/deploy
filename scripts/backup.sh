@@ -47,7 +47,6 @@ BACKUP_DATE_ISO="${BACKUP_DATE_ISO:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 BACKUP_RUN_ID="${BACKUP_RUN_ID:-$(printf '%s-%s' "$$" "$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || date -u +%N)")}"
 # Execution lock file. Defaults to a file inside the work directory; set
 # BACKUP_LOCK_FILE to a shared path to serialize runs across processes.
-BACKUP_LOCK_FILE="${BACKUP_LOCK_FILE:-${WORK_DIR}/.backup.lock}"
 # Set to 1 to skip acquiring the execution lock (not recommended).
 BACKUP_SKIP_LOCK="${BACKUP_SKIP_LOCK:-0}"
 # Required free bytes on the staging filesystem before a dump is created.
@@ -58,6 +57,7 @@ BACKUP_SKIP_FREE_SPACE_CHECK="${BACKUP_SKIP_FREE_SPACE_CHECK:-0}"
 
 # Working directory for staging artifacts.
 WORK_DIR="${BACKUP_WORK_DIR:-$(mktemp -d -t soroban-backup-XXXXXXXX)}"
+BACKUP_LOCK_FILE="${BACKUP_LOCK_FILE:-${WORK_DIR}/.backup.lock}"
 # Caller-owned directories may contain unrelated files; preserve them by default.
 if [[ -n "${BACKUP_WORK_DIR:-}" ]]; then
   CLEANUP_WORK_DIR="${BACKUP_CLEANUP_WORK_DIR:-0}"
@@ -175,9 +175,7 @@ UPLOAD_STATUS="pending"
 RETENTION_STATUS="pending"
 UPLOAD_ERROR=""
 RETENTION_ERROR=""
-UPLOADED_OBJECT_KEY=""
 UPLOADED_SIZE_BYTES="0"
-UPLOADED_CHECKSUM=""
 
 # ---------------------------------------------------------------------------
 # Logging helpers
@@ -257,7 +255,7 @@ cleanup() {
   fi
   exit "${exit_code}"
 }
-trap cleanup EXIT
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then trap cleanup EXIT; fi
 
 # ---------------------------------------------------------------------------
 # Validation helpers
@@ -281,7 +279,7 @@ validate_artifact_name() {
   fi
 
   # Control characters (0x00-0x1F, 0x7F).
-  if printf '%s' "${value}" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+  if [[ "$value" =~ [[:cntrl:]] ]]; then
     die 2 "${label} contains control characters: $(printf '%q' "${value}")"
   fi
 
@@ -376,6 +374,7 @@ check_free_space() {
 
   if [[ "${available_bytes}" -lt "${BACKUP_REQUIRED_FREE_BYTES}" ]]; then
     FAILURE_REASON="insufficient_space"
+    printf 'backup_staging_free_space_bytes %s\n' "$available_bytes" >&2
     die 1 "Insufficient free space in ${WORK_DIR}: ${available_bytes} bytes available, ${BACKUP_REQUIRED_FREE_BYTES} required (set BACKUP_REQUIRED_FREE_BYTES to adjust)"
   fi
   debug "Free space check passed: ${available_bytes} bytes available, ${BACKUP_REQUIRED_FREE_BYTES} required"
@@ -1170,6 +1169,8 @@ write_manifest() {
   local enc_basename
   enc_basename="$(basename "${encrypted_file}")"
 
+  local manifest_name
+  manifest_name="$(basename "${MANIFEST_PATH}")"
   cat > "${MANIFEST_PATH}" <<EOF
 {
   "schemaVersion": ${BACKUP_MANIFEST_SCHEMA_VERSION},
@@ -1216,7 +1217,7 @@ write_manifest() {
   "artifacts": {
     "archive": "$(json_escape "$(basename "${ARCHIVE_PATH}")")",
     "encrypted": "$(json_escape "${enc_basename}")",
-    "manifest": "$(json_escape "$(basename "${MANIFEST_PATH}")")"
+    "manifest": "$(json_escape "${manifest_name}")"
   }
 }
 EOF
@@ -1347,7 +1348,7 @@ main() {
     db_checksum="$(sha256sum "${staging_dir}/database.sql.gz" | awk '{print $1}')"
   fi
   if [[ -d "${staging_dir}/contracts" ]]; then
-    contracts_checksum="$(cd "${staging_dir}" && tar --sort=name -cf - contracts 2>/dev/null | sha256sum | awk '{print $1}')"
+    contracts_checksum="$(cd "${staging_dir}" && tar --sort=name --owner=0 --group=0 --numeric-owner -cf - contracts 2>/dev/null | sha256sum | awk '{print $1}')"
   fi
 
   # 6. Upload encrypted archive + manifest.
@@ -1360,8 +1361,6 @@ main() {
   [[ "${BACKUP_SKIP_CONTRACTS}" != "1" ]] && contracts_included="true"
 
   UPLOADED_SIZE_BYTES="${size_bytes}"
-  UPLOADED_CHECKSUM="${checksum}"
-  UPLOADED_OBJECT_KEY="${encrypted_key}"
 
   write_manifest "${ENCRYPTED_PATH}" "${checksum}" "${size_bytes}" \
     "${encrypted_key}" "${db_included}" "${contracts_included}" \
@@ -1501,4 +1500,4 @@ prune_old_backups() {
 
 # Called directly (not as `if ! main`) so `set -e` stays in effect inside it;
 # failure metrics are emitted by the EXIT trap.
-main
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main; fi

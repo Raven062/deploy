@@ -28,10 +28,11 @@ globalThis.fetch = async (url) => {
   if (scenario.throw) throw new Error(scenario.throw);
 
   const body = scenario.json ? JSON.stringify(scenario.json) : (scenario.text ?? '');
-  return {
-    ok: scenario.status >= 200 && scenario.status < 300,
+  return new globalThis.Response([204, 205, 304].includes(scenario.status) ? null : body, {
     status: scenario.status,
-    text: async () => body,
-    json: async () => JSON.parse(body),
-  };
+    headers: {
+      'content-type': scenario.json ? 'application/json' : 'text/plain',
+      ...scenario.headers,
+    },
+  });
 };

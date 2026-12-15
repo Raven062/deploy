@@ -22,7 +22,7 @@ for name, kind, valid in [('./database.sql.gz', tarfile.REGTYPE, True), ('../esc
             bundle.addfile(member, io.BytesIO(b''))
         archive.flush()
         try:
-            module.validate(archive.name)
+            module.validate(archive.name, require_components=False)
         except ValueError:
             assert not valid, name
         else:
@@ -58,13 +58,13 @@ def build(members):
 
 def expect_reject(archive, **kwargs):
     try:
-        module.validate(archive.name, **kwargs)
+        module.validate(archive.name, require_components=False, **kwargs)
     except ValueError:
         return
     raise AssertionError('oversized archive was accepted: %r' % (kwargs,))
 
 def expect_accept(archive, **kwargs):
-    module.validate(archive.name, **kwargs)
+    module.validate(archive.name, require_components=False, **kwargs)
 
 # Within budget.
 with build([('database.sql.gz', 10), ('contracts.tar.gz', 10)]) as archive:
@@ -112,14 +112,14 @@ def build(names):
 def expect_reject(names):
     with build(names) as archive:
         try:
-            module.validate(archive.name)
+            module.validate(archive.name, require_components=False)
         except ValueError:
             return
         raise AssertionError('duplicate members were accepted: %r' % (names,))
 
 def expect_accept(names):
     with build(names) as archive:
-        module.validate(archive.name)
+        module.validate(archive.name, require_components=False)
 
 # Exact duplicates.
 expect_reject(['a', 'a'])
@@ -155,11 +155,15 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 manifest = {
     'schemaVersion': 1,
+    'name': 'fixture', 'timestamp': '2026-01-01T00:00:00Z',
+    'sizeBytes': 123, 'artifacts': ['fixture.tar.gz'],
+    'checksum': {'algorithm': 'sha256', 'value': 'c' * 64},
+    'source': 'fixture', 'encryption': 'age', 'storage': 'local',
     'postgresServerVersion': '16.3',
     'pgDumpVersion': '16.3',
     'componentChecksums': {
-        'database.sql.gz': 'a' * 64,
-        'contracts.tar.gz': 'b' * 64,
+        'database': 'a' * 64,
+        'contracts': 'b' * 64,
     },
 }
 module.validate_manifest(manifest)
@@ -182,11 +186,15 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 manifest = {
     'schemaVersion': 999,
+    'name': 'fixture', 'timestamp': '2026-01-01T00:00:00Z',
+    'sizeBytes': 123, 'artifacts': ['fixture.tar.gz'],
+    'checksum': {'algorithm': 'sha256', 'value': 'c' * 64},
+    'source': 'fixture', 'encryption': 'age', 'storage': 'local',
     'postgresServerVersion': '16.3',
     'pgDumpVersion': '16.3',
     'componentChecksums': {
-        'database.sql.gz': 'a' * 64,
-        'contracts.tar.gz': 'b' * 64,
+        'database': 'a' * 64,
+        'contracts': 'b' * 64,
     },
 }
 try:
@@ -214,11 +222,15 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 base = {
     'schemaVersion': 1,
+    'name': 'fixture', 'timestamp': '2026-01-01T00:00:00Z',
+    'sizeBytes': 123, 'artifacts': ['fixture.tar.gz'],
+    'checksum': {'algorithm': 'sha256', 'value': 'c' * 64},
+    'source': 'fixture', 'encryption': 'age', 'storage': 'local',
     'postgresServerVersion': '16.3',
     'pgDumpVersion': '16.3',
     'componentChecksums': {
-        'database.sql.gz': 'a' * 64,
-        'contracts.tar.gz': 'b' * 64,
+        'database': 'a' * 64,
+        'contracts': 'b' * 64,
     },
 }
 invalid = []
@@ -252,7 +264,6 @@ for manifest in invalid:
 });
 
 test('archive validation enforces the component allowlist', () => {
-test('backup status reports upload success and prune failure independently', () => {
   const result = spawnSync(
     'python3',
     [
@@ -310,6 +321,19 @@ rejects(allowed + [('nested/database.sql.gz', tarfile.REGTYPE, 0o644, b'data')])
 rejects([allowed[0], allowed[2]])
 rejects([allowed[1], allowed[2]])
 rejects([allowed[2]])
+`,
+    ],
+    { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' }
+  );
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
+});
+
+test('backup status reports upload success and prune failure independently', () => {
+  const result = spawnSync(
+    'python3',
+    [
+      '-c',
+      `
 import importlib.util
 spec = importlib.util.spec_from_file_location('validator', 'scripts/validate-archive.py')
 module = importlib.util.module_from_spec(spec)
@@ -474,21 +498,25 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 base = {
     'schemaVersion': 1,
+    'name': 'fixture', 'timestamp': '2026-01-01T00:00:00Z',
+    'sizeBytes': 123, 'artifacts': ['fixture.tar.gz'],
+    'checksum': {'algorithm': 'sha256', 'value': 'c' * 64},
+    'source': 'fixture', 'encryption': 'age', 'storage': 'local',
     'postgresServerVersion': '16.3',
     'pgDumpVersion': '16.3',
     'componentChecksums': {
-        'database.sql.gz': 'a' * 64,
-        'contracts.tar.gz': 'b' * 64,
+        'database': 'a' * 64,
+        'contracts': 'b' * 64,
     },
 }
 invalid_checksums = [
     {},
-    {'database.sql.gz': 'a' * 64},
-    {'database.sql.gz': 'a' * 64, 'contracts.tar.gz': 'b' * 64, '../escape': 'c' * 64},
-    {'database.sql.gz': 'not-a-hash', 'contracts.tar.gz': 'b' * 64},
-    {'database.sql.gz': 'a' * 63, 'contracts.tar.gz': 'b' * 64},
-    {'database.sql.gz': 'g' * 64, 'contracts.tar.gz': 'b' * 64},
-    {'database.sql.gz': 123, 'contracts.tar.gz': 'b' * 64},
+    {'database': 'a' * 64},
+    {'database': 'a' * 64, 'contracts': 'b' * 64, '../escape': 'c' * 64},
+    {'database.sql.gz': 'not-a-hash', 'contracts': 'b' * 64},
+    {'database.sql.gz': 'a' * 63, 'contracts': 'b' * 64},
+    {'database.sql.gz': 'g' * 64, 'contracts': 'b' * 64},
+    {'database.sql.gz': 123, 'contracts': 'b' * 64},
 ]
 for checksums in invalid_checksums:
     manifest = dict(base)

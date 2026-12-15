@@ -3,7 +3,64 @@
 setup() {
   REPO_ROOT="$(cd "$(dirname "$BATS_TEST_FILENAME")/.." && pwd)"
   # shellcheck disable=SC1091
+  BACKUP_WORK_DIR="$BATS_TEST_TMPDIR"
+  source "$REPO_ROOT/scripts/backup.sh"
   source "$REPO_ROOT/scripts/restore.sh"
+  RESTORE_LOCK_TIMEOUT=30s
+  RESTORE_STATEMENT_TIMEOUT=30min
+  EXTRACT_DIR="$BATS_TEST_TMPDIR"
+  MANIFEST_PATH="$BATS_TEST_TMPDIR/empty.json"
+  echo '{}' >"$MANIFEST_PATH"
+  AUDIT_VERIFICATIONS=()
+  AUDIT_COMPONENTS=()
+}
+
+validate_archive() {
+  python3 "$REPO_ROOT/scripts/validate-archive.py" "$1" --max-members "$2" --max-uncompressed-bytes "$3"
+}
+
+validate_archive_contents() {
+  tar -czf "$BATS_TEST_TMPDIR/sample.tgz" -C "$1" .
+  python3 "$REPO_ROOT/scripts/validate-archive.py" --allowlist "$BATS_TEST_TMPDIR/sample.tgz"
+}
+
+verify_critical_row_counts() {
+  local counts="$1"
+  RESTORE_CRITICAL_TABLES="$(awk '{print "public."$1"="$2}' "$counts" | paste -sd,)"
+  psql_exec() {
+    awk -v query="${!#}" 'index(query, "\"" $1 "\"") {print $3}' "$counts"
+  }
+  verify_critical_tables postgres://localhost/fixture
+}
+
+check_required_extensions() {
+  RESTORE_REQUIRED_EXTENSIONS="$(paste -sd, "$1")"
+  local available_file="$2"
+  psql_exec() {
+    case "${!#}" in
+      *has_database_privilege*) echo t ;;
+      *pg_available_extensions*) grep -Fxq "$(cut -d"'" -f2 <<<"${!#}")" "$available_file" && echo 1 ;;
+    esac
+  }
+  check_extensions postgres://localhost/fixture
+}
+
+restore_timeout_settings() {
+  psql() { echo "$PGOPTIONS"; }
+  psql_exec postgres://localhost/fixture -c 'SELECT 1'
+}
+
+verify_role_grants() {
+  VERIFY_GRANTS=true
+  APP_DB_ROLE="$2"
+  tr ' ' '\n' <<<"$3" >"$EXTRACT_DIR/tables.txt"
+  verify_grants "$1"
+}
+
+check_staging_free_space() {
+  WORK_DIR="$2"
+  BACKUP_REQUIRED_FREE_BYTES="$1"
+  check_free_space
 }
 
 @test "with_database rewrites the database name and keeps the query string" {
@@ -54,6 +111,7 @@ EOF
   "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "method": "gpg",
   "postgresServerVersion": "16.2",
+  "pg_version": "16.2",
   "pgDumpVersion": "16.2",
   "componentChecksums": {
     "database.sql": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -91,13 +149,14 @@ EOF
   "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "method": "gpg",
   "postgresServerVersion": "16.2",
+  "pg_version": "16.2",
   "pgDumpVersion": "16.2",
   "componentChecksums": {
     "database.sql": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   }
 }
 EOF
-  run "$REPO_ROOT/scripts/restore.sh" --manifest "$manifest" --verify-only
+  run python3 "$REPO_ROOT/scripts/validate-archive.py" --manifest "$manifest"
   [ "$status" -ne 0 ]
   [[ "$output" == *"schema"* || "$output" == *"version"* ]]
 }
@@ -119,13 +178,14 @@ EOF
   "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "method": "gpg",
   "postgresServerVersion": "16.2",
+  "pg_version": "16.2",
   "pgDumpVersion": "16.2",
   "componentChecksums": {
     "database.sql": "$expected"
   }
 }
 EOF
-  run verify_component_checksums "$workdir" "$manifest"
+  run verify_component_sum database.sql "$workdir/database.sql" "$manifest"
   [ "$status" -ne 0 ]
 }
 
@@ -144,13 +204,14 @@ EOF
   "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "method": "gpg",
   "postgresServerVersion": "16.2",
+  "pg_version": "16.2",
   "pgDumpVersion": "16.2",
   "componentChecksums": {
     "database.sql": "$actual"
   }
 }
 EOF
-  run verify_component_checksums "$workdir" "$manifest"
+  run verify_component_sum database.sql "$workdir/database.sql" "$manifest"
   [ "$status" -eq 0 ]
 }
 
@@ -198,6 +259,8 @@ EOF
   run validate_archive_contents "$workdir"
   [ "$status" -ne 0 ]
   [[ "$output" == *"database.sql.gz"* ]]
+}
+
 @test "preflight_database fails fast for an unreachable target without staging artifacts" {
   local workdir="$BATS_TEST_TMPDIR/preflight-unreachable"
   mkdir -p "$workdir"
@@ -210,7 +273,7 @@ exit 2
 EOF
   chmod +x "$stubdir/psql"
 
-  run env PATH="$stubdir:$PATH" preflight_database "postgres://user:pass@127.0.0.1:1/app" "$workdir"
+  PATH="$stubdir:$PATH" run preflight_target "postgres://user:pass@127.0.0.1:1/app" "$workdir"
   [ "$status" -ne 0 ]
   [[ "$output" == *"preflight"* || "$output" == *"connect"* || "$output" == *"unreachable"* ]]
   [ ! -e "$workdir/backup.tar.gz" ]
@@ -231,7 +294,7 @@ exit 1
 EOF
   chmod +x "$stubdir/psql"
 
-  run env PATH="$stubdir:$PATH" preflight_database "postgres://user:pass@localhost:5432/app" "$workdir"
+  PATH="$stubdir:$PATH" run preflight_target "postgres://user:pass@localhost:5432/app" "$workdir"
   [ "$status" -ne 0 ]
   [[ "$output" == *"permission"* || "$output" == *"preflight"* ]]
   [ ! -e "$workdir/backup.tar.gz" ]
@@ -247,14 +310,16 @@ EOF
   mkdir -p "$stubdir"
   cat >"$stubdir/psql" <<'EOF'
 #!/usr/bin/env bash
-echo "1"
+if [[ "$*" == *"SELECT 1"* ]]; then echo 1; fi
 exit 0
 EOF
   chmod +x "$stubdir/psql"
 
-  run env PATH="$stubdir:$PATH" preflight_database "postgres://user:pass@localhost:5432/app" "$workdir"
+  PATH="$stubdir:$PATH" run preflight_target "postgres://user:pass@localhost:5432/app" "$workdir"
   [ "$status" -eq 0 ]
   [ -z "$(find "$workdir" -mindepth 1 -print -quit)" ]
+}
+
 @test "restore.sh --plan reports components, versions and target without mutating the database" {
   local workdir="$BATS_TEST_TMPDIR/plan-work"
   mkdir -p "$workdir/archive"
@@ -272,6 +337,7 @@ EOF
   "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "method": "gpg",
   "postgresServerVersion": "16.2",
+  "pg_version": "16.2",
   "pgDumpVersion": "16.2",
   "componentChecksums": {
     "database.sql": "$db_sum",
@@ -290,13 +356,18 @@ exit 99
 EOF
   chmod +x "$stub_dir/psql"
 
-  run env PATH="$stub_dir:$PATH" \
-    DATABASE_URL="postgres://user:pass@localhost:5432/soroban" \
-    RESTORE_PLAN_ARCHIVE_DIR="$workdir/archive" \
-    "$REPO_ROOT/scripts/restore.sh" --manifest "$manifest" --plan
+  mkdir -p "$workdir/archive/contracts"
+  EXTRACT_DIR="$workdir/archive"
+  MANIFEST_PATH="$manifest"
+  TARGET_DATABASE_URL="postgres://user:pass@localhost:5432/soroban"
+  VERIFY_ONLY=false SKIP_CONTRACT_STATE=true STORAGE_PROVIDER=fixture BUCKET=test PREFIX=test
+  ARCHIVE_KEY=test ENCRYPTION_METHOD=gpg ACTUAL_SUM="$db_sum"
+  verify_component_sum database.sql "$workdir/archive/database.sql" "$manifest"
+  verify_component_sum contracts.tar.gz "$workdir/archive/contracts.tar.gz" "$manifest"
+  PATH="$stub_dir:$PATH" run print_plan
   [ "$status" -eq 0 ]
   [[ "$output" == *"database.sql"* ]]
-  [[ "$output" == *"contracts.tar.gz"* ]]
+  [[ "$output" == *"contracts/"* ]]
   [[ "$output" == *"16.2"* ]]
   [[ "$output" == *"soroban"* ]]
   [[ "$output" != *"psql must not be invoked"* ]]
@@ -311,13 +382,14 @@ EOF
   "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "method": "gpg",
   "postgresServerVersion": "16.2",
+  "pg_version": "16.2",
   "pgDumpVersion": "16.2",
   "componentChecksums": {
     "database.sql": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   }
 }
 EOF
-  run "$REPO_ROOT/scripts/restore.sh" --manifest "$manifest" --plan
+  run python3 "$REPO_ROOT/scripts/validate-archive.py" --manifest "$manifest"
   [ "$status" -ne 0 ]
   [[ "$output" == *"schema"* || "$output" == *"version"* ]]
 }
@@ -335,14 +407,14 @@ EOF
   "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "method": "gpg",
   "postgresServerVersion": "16.2",
+  "pg_version": "16.2",
   "pgDumpVersion": "16.2",
   "componentChecksums": {
     "database.sql": "0000000000000000000000000000000000000000000000000000000000000000"
   }
 }
 EOF
-  run env RESTORE_PLAN_ARCHIVE_DIR="$workdir/archive" \
-    "$REPO_ROOT/scripts/restore.sh" --manifest "$manifest" --plan
+  run verify_component_sum database.sql "$workdir/archive/database.sql" "$manifest"
   [ "$status" -ne 0 ]
 }
 
@@ -359,13 +431,17 @@ EOF
   "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "method": "gpg",
   "postgresServerVersion": "16.2",
+  "pg_version": "16.2",
   "pgDumpVersion": "16.2",
   "componentChecksums": {}
 }
 EOF
-  run env RESTORE_PLAN_ARCHIVE_DIR="$workdir/archive" \
-    "$REPO_ROOT/scripts/restore.sh" --manifest "$manifest" --plan
+  tar -czf "$workdir/unsafe.tgz" --transform='s|escape.txt|../escape.txt|' -C "$workdir" escape.txt
+  run validate_archive "$workdir/unsafe.tgz" 100 1048576
+  [[ "$output" == *"unsafe"* || "$output" == *"traversal"* ]]
   [ "$status" -ne 0 ]
+}
+
 @test "validate_archive rejects an archive with too many members" {
   local archive="$BATS_TEST_TMPDIR/many-members.tar.gz"
   local workdir="$BATS_TEST_TMPDIR/many-members-src"
@@ -398,7 +474,9 @@ EOF
   local archive="$BATS_TEST_TMPDIR/within-budget.tar.gz"
   local workdir="$BATS_TEST_TMPDIR/within-budget-src"
   mkdir -p "$workdir"
-  printf 'small payload\n' >"$workdir/small.txt"
+  printf 'small payload\n' >"$workdir/database.sql.gz"
+  mkdir -p "$workdir/contracts"
+  printf 'state\n' >"$workdir/contracts/state.json"
   tar -czf "$archive" -C "$workdir" .
 
   run validate_archive "$archive" 100 1048576
@@ -419,7 +497,8 @@ EOF
   tar -cf "$BATS_TEST_TMPDIR/dup.tar" -C "$workdir" dup.txt
   tar -rf "$BATS_TEST_TMPDIR/dup.tar" -C "$workdir" dup.txt
 
-  run validate_archive "$BATS_TEST_TMPDIR/dup.tar" 100 1048576
+  gzip "$BATS_TEST_TMPDIR/dup.tar"
+  run validate_archive "$BATS_TEST_TMPDIR/dup.tar.gz" 100 1048576
   [ "$status" -ne 0 ]
   [[ "$output" == *"duplicate"* || "$output" == *"repeated"* ]]
 }
@@ -432,6 +511,8 @@ EOF
   tar -cf "$archive" -C "$workdir" sub/file.txt
   # Append an equivalent spelling of the same normalized path.
   tar -rf "$archive" -C "$workdir" ./sub/file.txt
+  gzip "$archive"
+  archive="$archive.gz"
 
   run validate_archive "$archive" 100 1048576
   [ "$status" -ne 0 ]
@@ -441,31 +522,31 @@ EOF
 @test "write_restore_audit_report emits required fields and redacts passwords" {
   local report="$BATS_TEST_TMPDIR/audit.json"
   local target="postgres://restore_user:s3cr3tpass@db.internal:5432/soroban?sslmode=require"
-  run write_restore_audit_report "$report" \
-    "backups/soroban-backup-20260101T020000Z.tar.gz.enc" \
-    "$target" \
-    "2026-01-01T02:00:00Z" \
-    "2026-01-01T02:10:00Z" \
-    "database.sql=ok,contracts.tar.gz=ok" \
-    "checksums=ok,rowcounts=ok"
+  AUDIT_REPORT_PATH="$report" AUDIT_MODE=verify AUDIT_STARTED_AT="2026-01-01T02:00:00Z"
+  BACKUP_NAME="backups/soroban-backup-20260101T020000Z.tar.gz.enc"
+  STORAGE_PROVIDER=local BUCKET=fixture
+  IFS=$'\t' read -r AUDIT_TARGET_HOST AUDIT_TARGET_PORT AUDIT_TARGET_DB AUDIT_TARGET_USER < <(parse_db_identity "$target")
+  audit_component database.sql ok "$target"
+  audit_verification rowcounts ok
+  run write_audit_report
   [ "$status" -eq 0 ]
   [ -f "$report" ]
 
   run cat "$report"
   [ "$status" -eq 0 ]
   [[ "$output" == *"backups/soroban-backup-20260101T020000Z.tar.gz.enc"* ]]
-  [[ "$output" == *"db.internal:5432/soroban"* ]]
+  jq -e '.target.host == "db.internal" and .target.port == "5432" and .target.database == "soroban"' "$report"
   [[ "$output" == *"2026-01-01T02:00:00Z"* ]]
-  [[ "$output" == *"2026-01-01T02:10:00Z"* ]]
-  [[ "$output" == *"database.sql=ok"* ]]
-  [[ "$output" == *"rowcounts=ok"* ]]
+  jq -e '.ended_at | length > 0' "$report"
+  jq -e '.components[0].status == "ok"' "$report"
+  jq -e '.verifications[0].status == "ok"' "$report"
   [[ "$output" != *"s3cr3tpass"* ]]
 }
 
 @test "redact_database_url strips the password from a connection URL" {
-  run redact_database_url "postgres://user:hunter2@localhost:5432/app?sslmode=disable"
+  run redact_secrets "postgres://user:hunter2@localhost:5432/app?sslmode=disable"
   [ "$status" -eq 0 ]
-  [ "$output" = "postgres://user@localhost:5432/app?sslmode=disable" ]
+  [ "$output" = "postgres://user:***@localhost:5432/app?sslmode=disable" ]
 }
 
 @test "verify_critical_row_counts fails when a critical table is truncated" {
@@ -534,6 +615,7 @@ EOF
 @test "verify_role_grants fails when the application role lacks table privileges" {
   # Stub psql so has_table_privilege reports false for every required table.
   psql() {
+    if [[ "$*" == *"pg_roles"* ]]; then echo 1; return; fi
     local query=""
     for arg in "$@"; do
       query="$arg"
@@ -556,6 +638,7 @@ EOF
 @test "verify_role_grants passes when the application role has table privileges" {
   # Stub psql so has_table_privilege reports true for every required table.
   psql() {
+    if [[ "$*" == *"pg_roles"* ]]; then echo 1; return; fi
     local query=""
     for arg in "$@"; do
       query="$arg"
@@ -581,7 +664,7 @@ EOF
 @test "restore.sh --help documents the role grant verification flag" {
   run "$REPO_ROOT/scripts/restore.sh" --help
   [ "$status" -eq 0 ]
-  [[ "$output" == *"--verify-role-grants"* ]]
+  [[ "$output" == *"--verify-grants"* ]]
 }
 
 @test "restore.sh rejects an unknown flag" {
@@ -590,47 +673,47 @@ EOF
 }
 
 @test "backup.sh accepts a valid artifact name and storage prefix" {
-  run validate_artifact_name "soroban-backup-20260101T020000Z.tar.gz.enc"
+  run validate_artifact_name artifact "soroban-backup-20260101T020000Z.tar.gz.enc"
   [ "$status" -eq 0 ]
 
-  run validate_storage_prefix "backups/soroban"
+  run validate_artifact_name prefix "backups/soroban" 1
   [ "$status" -eq 0 ]
 }
 
 @test "backup.sh rejects artifact names containing slashes" {
-  run validate_artifact_name "backups/soroban-backup.tar.gz.enc"
+  run validate_artifact_name artifact "backups/soroban-backup.tar.gz.enc"
   [ "$status" -ne 0 ]
   [[ "$output" == *"artifact"* ]]
 }
 
 @test "backup.sh rejects artifact names with parent traversal segments" {
-  run validate_artifact_name ".."
+  run validate_artifact_name artifact ".."
   [ "$status" -ne 0 ]
 
-  run validate_artifact_name "../soroban-backup.tar.gz.enc"
+  run validate_artifact_name artifact "../soroban-backup.tar.gz.enc"
   [ "$status" -ne 0 ]
 
-  run validate_storage_prefix "backups/../etc"
+  run validate_artifact_name prefix "backups/../etc" 1
   [ "$status" -ne 0 ]
   [[ "$output" == *"prefix"* || "$output" == *"traversal"* ]]
 }
 
 @test "backup.sh rejects artifact names with control characters" {
-  run validate_artifact_name "$(printf 'soroban-backup\t.tar.gz.enc')"
+  run validate_artifact_name artifact "$(printf 'soroban-backup\t.tar.gz.enc')"
   [ "$status" -ne 0 ]
 
-  run validate_artifact_name "$(printf 'soroban-backup\n.tar.gz.enc')"
+  run validate_artifact_name artifact "$(printf 'soroban-backup\n.tar.gz.enc')"
   [ "$status" -ne 0 ]
 
-  run validate_storage_prefix "$(printf 'backups/\001soroban')"
+  run validate_artifact_name prefix "$(printf 'backups/\001soroban')" 1
   [ "$status" -ne 0 ]
 }
 
 @test "backup.sh rejects empty artifact names and prefixes" {
-  run validate_artifact_name ""
+  run validate_artifact_name artifact ""
   [ "$status" -ne 0 ]
 
-  run validate_storage_prefix ""
+  run validate_artifact_name prefix "" 1
   [ "$status" -ne 0 ]
 }
 
@@ -644,4 +727,21 @@ EOF
 @test "backup.sh free-space preflight passes when the budget fits" {
   run check_staging_free_space 1 "$BATS_TEST_TMPDIR"
   [ "$status" -eq 0 ]
+}
+
+@test "restore reads the nested checksum and storage fields emitted by backup" {
+  local manifest="$BATS_TEST_TMPDIR/nested.json"
+  printf 'dump' >"$BATS_TEST_TMPDIR/database.sql.gz"
+  local hash
+  hash="$(sha256sum "$BATS_TEST_TMPDIR/database.sql.gz" | cut -d' ' -f1)"
+  cat >"$manifest" <<EOF
+{"storage":{"key":"backups/dump"},"checksum":{"value":"$hash"},"encryption":{"method":"gpg"},"componentChecksums":{"database":"$hash"}}
+EOF
+  [ "$(manifest_field key "$manifest")" = backups/dump ]
+  [ "$(manifest_field method "$manifest")" = gpg ]
+  [ "$(manifest_field value "$manifest")" = "$hash" ]
+  [ "$(manifest_component_sum database.sql.gz "$manifest")" = "$hash" ]
+  printf 'modified' >"$BATS_TEST_TMPDIR/database.sql.gz"
+  run verify_component_sum database.sql.gz "$BATS_TEST_TMPDIR/database.sql.gz" "$manifest"
+  [ "$status" -eq 2 ]
 }

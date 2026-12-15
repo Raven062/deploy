@@ -27,6 +27,10 @@ env:
 
 jobs:
   backup:
+    outputs:
+      upload_status: ${{ steps.outcome.outputs.upload_status }}
+      retention_status: ${{ steps.outcome.outputs.retention_status }}
+      telemetry_emitted: ${{ steps.telemetry.outputs.emitted }}
     if: github.event_name == 'workflow_dispatch' && inputs.job != 'verify' || github.event.schedule == '0 2 * * *'
     runs-on: ubuntu-latest
     steps:
@@ -126,12 +130,13 @@ jobs:
         run: bash scripts/backup.sh
 
       - name: Report upload and retention outcomes separately
+        id: outcome
         if: always() && steps.config.outputs.ready == 'true'
         env:
           BACKUP_OUTPUT_DIR: backups
         run: |
           set -euo pipefail
-          status_file="$(ls -1t backups/*.json 2>/dev/null | head -n1 || true)"
+          status_file="$(find backups -maxdepth 1 -type f -name '*.json' -printf '%T@ %p\n' | sort -nr | sed -n '1s/^[^ ]* //p')"
           upload_status="unknown"
           retention_status="unknown"
           if [[ -n "${status_file}" ]]; then
@@ -164,7 +169,7 @@ jobs:
           # disconnected metrics pipeline from a reported backup failure if the
           # workflow actually emits the expected series. Assert the staged
           # metrics file carries the success flag and last-success timestamp.
-          metrics_file="$(ls -1t backups/**/*.prom backups/*.prom 2>/dev/null | head -n1 || true)"
+          metrics_file="$(find backups -type f -name '*.prom' -printf '%T@ %p\n' | sort -nr | sed -n '1s/^[^ ]* //p')"
           emitted="false"
           missing=""
           if [[ -z "${metrics_file}" ]]; then
@@ -318,7 +323,7 @@ jobs:
           cat > "${workdir}/backups/backup-test.json" <<'JSON'
           {"upload_status":"success","retention_status":"failure"}
           JSON
-          status_file="$(ls -1t "${workdir}"/backups/*.json | head -n1)"
+          status_file="$(find "${workdir}/backups" -type f -name '*.json' -print -quit)"
           upload_status="$(jq -r '.upload_status' "${status_file}")"
           retention_status="$(jq -r '.retention_status' "${status_file}")"
           test "${upload_status}" = "success"

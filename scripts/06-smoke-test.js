@@ -34,7 +34,7 @@
 import { parseFrontendConfig } from "./frontend-config.js";
 
 function parseArgs(argv) {
-  const opts = { base: null, frontendUrl: null, reportPath: null };
+  const opts = { base: null, frontendUrl: process.env.FRONTEND_URL || null, reportPath: process.env.SMOKE_REPORT_PATH || null };
   const rest = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -129,7 +129,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_M
   try {
     return await fetch(url, {
       ...options,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: globalThis.AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
     if (err?.name === "TimeoutError" || err?.name === "AbortError") {
@@ -169,13 +169,13 @@ async function check(label, fn) {
     const durationMs = Date.now() - startedAt;
     console.log(`  ✅ ${label}${result ? `  →  ${result}` : ""}`);
     passed++;
-    reportEntries.push({ name: label, durationMs, status: "passed", result: result ?? null, error: null });
+    reportEntries.push({ name: label, durationMs, ok: true, status: "passed", result: result ?? null, error: null });
   } catch (err) {
     const durationMs = Date.now() - startedAt;
     const message = sanitize(err?.message ?? err);
     console.error(`  ❌ ${label}  →  ${message}`);
     failed++;
-    reportEntries.push({ name: label, durationMs, status: "failed", result: null, error: message });
+    reportEntries.push({ name: label, durationMs, ok: false, status: "failed", result: null, error: message });
   }
 }
 
@@ -351,7 +351,7 @@ await check("Admin stats endpoint protected", async () => {
     let target;
     try {
       target = new URL(location, url("/admin/stats"));
-    } catch (err) {
+    } catch {
       throw new Error(`Authenticated request redirected to an invalid Location "${location}"`);
     }
     if (target.origin !== new URL(BASE).origin) {

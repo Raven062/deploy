@@ -82,6 +82,8 @@ test('parseArgs accepts equals syntax and rejects unknown or valueless options',
     target: 'k8s',
     envFile: 'dev.env',
     help: false,
+    json: false,
+    strict: false,
   });
   assert.throws(() => parseArgs(['--unknown']), /unknown argument/);
   assert.throws(() => parseArgs(['--target']), /requires a value/);
@@ -177,7 +179,15 @@ test('run --json exits zero for a valid environment', async () => {
   const { run } = await checkEnv;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-env-test-'));
   const file = path.join(dir, '.env');
-  fs.writeFileSync(file, 'SUPABASE_URL=http://localhost:54321\n');
+  const account = Keypair.random();
+  fs.writeFileSync(file, [
+    'SUPABASE_URL=http://localhost:54321', 'POSTGRES_USER=fixture', 'POSTGRES_PASSWORD=fixture',
+    'POSTGRES_DB=fixture', 'STELLAR_NETWORK=testnet', 'SOROBAN_RPC_URL=https://rpc.example.org',
+    'STELLAR_PUBLIC_KEY=' + account.publicKey(), 'STELLAR_SECRET_KEY=' + account.secret(),
+    'REGISTRY_SECRET_KEY=' + account.secret(), 'AGENT_SECRET_KEY=' + account.secret(),
+    'SUPABASE_ANON_KEY=fixture', 'SUPABASE_SERVICE_KEY=fixture',
+    'ADMIN_API_KEY=fixture', 'OPENROUTER_API_KEY=fixture',
+  ].join('\n'));
 
   const previousSupabaseUrl = process.env.SUPABASE_URL;
   delete process.env.SUPABASE_URL;
@@ -275,7 +285,7 @@ test('validateEnv accepts testnet and mainnet STELLAR_NETWORK values', async () 
   const { validateEnv } = await checkEnv;
   const spec = [{ name: 'STELLAR_NETWORK', description: 'Stellar network' }];
 
-  for (const network of ['testnet', 'mainnet']) {
+  for (const network of ['testnet', 'mainnet', 'futurenet', 'standalone']) {
     const result = validateEnv(spec, { STELLAR_NETWORK: network }, 'compose');
     assert.equal(result.ok, true, `${network} should be accepted`);
     assert.deepEqual(result.invalidNetwork || [], []);
@@ -286,7 +296,7 @@ test('validateEnv rejects unsupported STELLAR_NETWORK values with an actionable 
   const { validateEnv } = await checkEnv;
   const spec = [{ name: 'STELLAR_NETWORK', description: 'Stellar network' }];
 
-  for (const network of ['futurenet', 'Testnet', 'main-net', 'public']) {
+  for (const network of ['devnet', 'Testnet', 'main-net', 'public']) {
     const result = validateEnv(spec, { STELLAR_NETWORK: network }, 'compose');
     assert.equal(result.ok, false, `${network} should be rejected`);
     assert.deepEqual(result.invalidNetwork, ['STELLAR_NETWORK']);
@@ -424,13 +434,14 @@ test('validateEnv preserves valid values that intentionally contain internal spa
 
 test('run reports unsupported STELLAR_NETWORK without leaking secrets', async () => {
   const keypair = Keypair.random();
+  const { run } = await checkEnv;
   const { result, errors } = withEnv(
     {
-      STELLAR_NETWORK: 'futurenet',
+      STELLAR_NETWORK: 'devnet',
       STELLAR_PUBLIC_KEY: keypair.publicKey(),
       STELLAR_SECRET_KEY: keypair.secret(),
     },
-    () => captureConsole(() => checkEnv.then((mod) => mod.run(['--target=compose'])))
+    () => captureConsole(() => run(['--target=compose']))
   );
   const code = await result;
   assert.equal(code, 1);

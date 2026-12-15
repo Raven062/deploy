@@ -100,7 +100,7 @@ function isPlaceholder(value) {
 function isBlank(value) {
   if (value === undefined || value === null) return true;
   if (typeof value !== 'string') return false;
-  if (value.trim() !== '') return false;
+  value = value.trim();
   // Quoted whitespace, e.g. `" "` or `'  '`, is also considered blank.
   const unquoted = value.replace(/^(['"])(.*)\1$/s, '$2');
   return unquoted.trim() === '';
@@ -129,6 +129,8 @@ const STRKEY_FIELDS = {
   STELLAR_CONTRACT_VAULT_REGISTRY: 'contract',
   STELLAR_CONTRACT_ACCESS_LEASE: 'contract',
   STELLAR_CONTRACT_SUBSCRIPTION: 'contract',
+  CONTRACT_ID: 'contract',
+  STELLAR_CONTRACT_ID: 'contract',
   USDC_CONTRACT_ID: 'contract',
 };
 
@@ -274,8 +276,10 @@ const URL_PROTOCOLS = {
  * @param {string} filePath
  * @returns {Record<string, string>}
  */
-export function parseEnvFile(filePath) {
-  return parseEnvFileDetailed(filePath).env;
+export function parseEnvFile(filePath, { withDuplicates = false } = {}) {
+  const { env, occurrences } = parseEnvFileDetailed(filePath);
+  if (!withDuplicates) return env;
+  return { values: env, duplicates: findDuplicateKeys(occurrences) };
 }
 
 /**
@@ -388,7 +392,11 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
   /** @type {Record<string, string>} */
   const resolved = {};
 
-  for (const spec of specs) {
+  const fields = [...specs];
+  if (process.env.STELLAR_CONTRACT_ID !== undefined || fileEnv.STELLAR_CONTRACT_ID !== undefined) {
+    fields.push({ name: 'STELLAR_CONTRACT_ID', description: 'Stellar contract ID' });
+  }
+  for (const spec of fields) {
     // process.env takes precedence over the file (mirrors how dotenv works in apps)
     const value = process.env[spec.name] ?? fileEnv[spec.name];
     if (isBlank(value)) {
@@ -406,7 +414,8 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
         const url = new URL(value);
         if (!allowedProtocols.includes(url.protocol) || !url.hostname) {
           invalidUrl.push(spec.name);
-        } else if (strict && url.protocol === 'http:' && !isLocalHost(url.hostname)) {
+        }
+        if (strict && url.protocol === 'http:' && !isLocalHost(url.hostname)) {
           insecureUrl.push(spec.name);
         }
       } catch {
@@ -414,8 +423,8 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
       }
     }
     if (spec.name === 'STELLAR_NETWORK') {
-      if (!SUPPORTED_NETWORKS.includes(value.trim().toLowerCase())) invalidNetwork.push(spec.name);
-      if (strict && /testnet/i.test(value)) testnet.push(spec.name);
+      if (!SUPPORTED_NETWORKS.includes(value)) invalidNetwork.push(spec.name);
+      if (strict && value !== 'mainnet') testnet.push(spec.name);
     }
     const strKeyKind = STRKEY_FIELDS[spec.name];
     if (strKeyKind && !isValidStrKey(value, strKeyKind)) invalidKey.push(spec.name);
@@ -435,7 +444,7 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
     try {
       const derived = Keypair.fromSecret(secret).publicKey();
       if (derived !== publicKey) {
-        keyMismatch.push('STELLAR_PUBLIC_KEY');
+        keyMismatch.push('STELLAR_PUBLIC_KEY', 'STELLAR_SECRET_KEY');
       }
     } catch {
       // A secret that cannot be parsed was already reported via invalidKey.
@@ -446,6 +455,16 @@ export function validateEnv(specs, fileEnv, target, options = {}) {
   }
 
   return {
+    invalidStrKey: invalidKey,
+    errors: [
+      ...invalidNetwork.map(name => `${name} must be one of ${SUPPORTED_NETWORKS.join(", ")}`),
+      ...invalidKey.map(name => `${name} has an invalid checksum or encoding`),
+      ...keyMismatch.map(name => `${name} does not match the configured key pair`),
+      ...(testnet.length ? [{ code: 'TESTNET_CONFIG', variables: testnet }] : []),
+      ...(insecureUrl.length ? [{ code: 'INSECURE_ENDPOINT', variables: insecureUrl }] : []),
+    ],
+    values: Object.fromEntries(fields.filter(field => !field.secret && !/SECRET|TOKEN|PASSWORD|DATABASE_URL|API_KEY/.test(field.name) && resolved[field.name] !== undefined)
+      .map(field => [field.name, resolved[field.name]])),
     ok: [missing, placeholder, invalidUrl, testnet, insecureUrl, invalidNetwork, invalidKey, keyMismatch].every(items => items.length === 0),
     missing, placeholder, invalidUrl, testnet, insecureUrl, invalidNetwork, invalidKey, keyMismatch,
   };
@@ -628,7 +647,7 @@ export function run(argv = process.argv.slice(2), cwd = process.cwd()) {
   const resolvedEnvFile = resolve(cwd, envFile);
   const { env: fileEnv, occurrences } = parseEnvFileDetailed(resolvedEnvFile);
   const duplicates = findDuplicateKeys(occurrences);
-  const specs = TARGETS[target];
+  const specs = [...TARGETS[target]];
 
   const result = validateEnv(specs, fileEnv, target, { strict });
   const { ok, missing, placeholder, invalidUrl, testnet, insecureUrl, invalidNetwork, invalidKey, keyMismatch } = result;

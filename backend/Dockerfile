@@ -22,12 +22,9 @@ FROM node:${NODE_VERSION}-alpine AS deps
 ARG NPM_FLAGS
 WORKDIR /app
 
-# Build tooling for any native modules
-RUN apk add --no-cache python3 make g++
-
-COPY package.json package-lock.json* ./
-# Skip lifecycle scripts: the postinstall symlinks packages/registry-client,
-# which is not copied yet. It is vendored explicitly below instead.
+COPY package.json package-lock.json ./
+COPY packages/registry-client/package.json ./packages/registry-client/
+# Install the local registry package from its manifest before copying sources.
 # Require the committed lockfile to keep the image reproducible.
 RUN npm ci --ignore-scripts ${NPM_FLAGS}
 
@@ -36,14 +33,9 @@ FROM node:${NODE_VERSION}-alpine AS prod-deps
 ARG NPM_FLAGS
 WORKDIR /app
 
-RUN apk add --no-cache python3 make g++
-
-COPY package.json package-lock.json* ./
+COPY package.json package-lock.json ./
+COPY packages/registry-client/package.json ./packages/registry-client/
 RUN npm ci --omit=dev --ignore-scripts ${NPM_FLAGS}
-
-COPY packages/registry-client ./packages/registry-client
-RUN mkdir -p node_modules/@synapsvault && \
-    cp -R packages/registry-client node_modules/@synapsvault/registry-client
 
 # ---------- Stage 3: Build ----------
 FROM node:${NODE_VERSION}-alpine AS build
@@ -52,33 +44,35 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-RUN mkdir -p node_modules/@synapsvault && \
-    rm -rf node_modules/@synapsvault/registry-client && \
-    cp -R packages/registry-client node_modules/@synapsvault/registry-client
-
-# The upstream build script tolerates type errors (`|| true`), so fail here if
-# it did not actually produce the server entrypoint.
+# npm links the local registry package, so build its entrypoint before the API.
 RUN npm run build && test -f dist/index.js
 
 # ---------- Target: migrate ----------
-# Slim image: only drizzle-kit, the drizzle config and the migrations are
-# needed to run `drizzle-kit migrate`. Avoids shipping the full build stage
-# (dev deps, sources, compilers) in the init container.
+# Run the SQL journal with the locked Drizzle runtime and postgres-js.
+# Generating migrations needs the compiler. Applying them only needs the driver.
 FROM node:${NODE_VERSION}-alpine AS migrate
-ARG NPM_FLAGS
 WORKDIR /app
-
 ENV NODE_ENV=production
-
-# Install drizzle-kit standalone (no app dependency tree required).
-RUN npm install --no-audit --no-fund --ignore-scripts drizzle-kit@0.31.11
-
-# Only the config and migrations are required at runtime.
-COPY drizzle.config.ts ./drizzle.config.ts
+COPY --from=prod-deps /app/node_modules/postgres ./node_modules/postgres
+COPY --from=prod-deps /app/node_modules/drizzle-orm ./node_modules/drizzle-orm
 COPY drizzle ./drizzle
-
+RUN printf '%s\n' \
+    'import postgres from "postgres";' \
+    'import { drizzle } from "drizzle-orm/postgres-js";' \
+    'import { migrate } from "drizzle-orm/postgres-js/migrator";' \
+    'if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");' \
+    'const client = postgres(process.env.DATABASE_URL, { max: 1 });' \
+    'try {' \
+    '  await migrate(drizzle(client), {' \
+    '    migrationsFolder: "./drizzle",' \
+    '    migrationsSchema: "public",' \
+    '    migrationsTable: "__drizzle_migrations",' \
+    '  });' \
+    '} finally {' \
+    '  await client.end();' \
+    '}' > migrate.mjs
 USER node
-CMD ["npx", "--no-install", "drizzle-kit", "migrate"]
+CMD ["node", "migrate.mjs"]
 
 # ---------- Target: runtime (default) ----------
 FROM node:${NODE_VERSION}-alpine AS runtime
@@ -108,6 +102,7 @@ ENV NODE_ENV=production \
 # Copy production dependencies and compiled output
 COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist
+COPY --from=build --chown=node:node /app/packages/registry-client ./packages/registry-client
 COPY --from=build --chown=node:node /app/package.json ./package.json
 
 # Run as the unprivileged user that ships with the node image

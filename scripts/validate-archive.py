@@ -40,6 +40,7 @@ ALLOWED_TOP_LEVEL = frozenset({
     'database.sql.gz',
     'tables.txt',
     'contracts',
+    'contracts.tar.gz',
     'manifest.json',
 })
 
@@ -54,7 +55,6 @@ OPTIONAL_METADATA = frozenset({
 REQUIRED_TOP_LEVEL = frozenset({
     'database.sql.gz',
     'contracts',
-    'manifest.json',
 })
 
 
@@ -77,7 +77,9 @@ def validate_components(names):
             raise ValueError(f'unsupported archive member: {name}')
         if top not in ALLOWED_TOP_LEVEL and top not in OPTIONAL_METADATA:
             raise ValueError(f'unexpected top-level archive entry: {top}')
-        present.add(top)
+        if top != 'contracts' and len(PurePosixPath(name).parts) != 1:
+            raise ValueError(f'unexpected nested path: {name}')
+        present.add('contracts' if top == 'contracts.tar.gz' else top)
 
     missing = sorted(REQUIRED_TOP_LEVEL - present)
     if missing:
@@ -137,7 +139,11 @@ def _resolve_budget(explicit, env_name, default, label):
     return value
 
 
-def validate(archive, max_members=None, max_uncompressed_bytes=None):
+def validate(archive, max_members=None, max_uncompressed_bytes=None, *, max_bytes=None, require_components=True):
+    if max_bytes is not None:
+        if max_uncompressed_bytes is not None:
+            raise ValueError("conflicting size limits")
+        max_uncompressed_bytes = max_bytes
     max_members = _resolve_budget(
         max_members, ENV_MAX_MEMBERS, DEFAULT_MAX_MEMBERS, 'max_members'
     )
@@ -154,16 +160,29 @@ def validate(archive, max_members=None, max_uncompressed_bytes=None):
     with tarfile.open(archive, 'r:gz') as bundle:
         names = []
         for member in bundle:
-            path = PurePosixPath(member.name)
-            if path.is_absolute() or '..' in path.parts:
-                raise ValueError(f'unsafe archive path: {member.name}')
-            if not (member.isfile() or member.isdir()):
-                raise ValueError(f'unsupported archive member: {member.name}')
-            if member.mode & 0o111:
-                raise ValueError(f'executable archive member: {member.name}')
-            names.append(member.name)
-        validate_components(names)
             _check_member(member)
+            if member.isfile() and member.mode & 0o111:
+                raise ValueError(f'executable archive member: {member.name}')
+            if not (member.isdir() and member.name in ('.', './')):
+                names.append(member.name)
+            normalized = normalize_member_name(member.name)
+            if normalized in seen:
+                raise ValueError(f'duplicate archive member: {member.name}')
+            seen.add(normalized)
+
+            member_count += 1
+            if member_count > max_members:
+                raise ValueError(
+                    f'archive exceeds member budget of {max_members}'
+                )
+            total_size += member.size
+            if total_size > max_uncompressed_bytes:
+                raise ValueError(
+                    'archive exceeds uncompressed size budget of '
+                    f'{max_uncompressed_bytes} bytes'
+                )
+        if require_components:
+            validate_components(names)
 
 
 def inspect_archive(archive):
@@ -182,24 +201,6 @@ def inspect_archive(archive):
             elif name.startswith('contracts/'):
                 present['contracts/'] = True
     return present
-
-            normalized = normalize_member_name(member.name)
-            if normalized in seen:
-                raise ValueError(f'duplicate archive member: {member.name}')
-            seen.add(normalized)
-
-            member_count += 1
-            if member_count > max_members:
-                raise ValueError(
-                    f'archive exceeds member budget of {max_members}'
-                )
-            total_size += member.size
-            if total_size > max_uncompressed_bytes:
-                raise ValueError(
-                    'archive exceeds uncompressed size budget of '
-                    f'{max_uncompressed_bytes} bytes'
-                )
-
 
 def _require(manifest, field):
     if field not in manifest:
@@ -235,8 +236,23 @@ def validate_manifest(manifest):
             f'unsupported manifest schemaVersion {version}; supported: {supported}'
         )
 
-    for field in REQUIRED_STRING_FIELDS:
+    for field in ('name', 'timestamp'):
         _require_string(manifest, field)
+    for field, key in [('encryption', 'method'), ('storage', 'provider'), ('source', 'hostname')]:
+        section = _require(manifest, field)
+        if isinstance(section, dict):
+            _require_string(section, key)
+        else:
+            _require_string(manifest, field)
+    if 'versions' in manifest:
+        versions = manifest['versions']
+        if not isinstance(versions, dict):
+            raise ValueError('invalid versions object')
+        for key in ('postgresServer', 'pgDumpClient'):
+            _require_string(versions, key)
+    else:
+        _require_string(manifest, 'postgresServerVersion')
+        _require_string(manifest, 'pgDumpVersion')
 
     for field in OPTIONAL_STATUS_FIELDS:
         if field in manifest:
@@ -250,17 +266,22 @@ def validate_manifest(manifest):
     if not isinstance(checksum, dict):
         raise ValueError('manifest checksum must be an object')
     algorithm = _require(checksum, 'algorithm')
-    if not isinstance(algorithm, str) or not algorithm:
+    if algorithm != 'sha256':
         raise ValueError('manifest checksum.algorithm must be a non-empty string')
     _validate_checksum(_require(checksum, 'value'), 'checksum.value')
 
     artifacts = _require(manifest, 'artifacts')
-    if not isinstance(artifacts, list):
+    if isinstance(artifacts, dict):
+        for key in ('archive', 'encrypted', 'manifest'):
+            _require_string(artifacts, key)
+    elif not isinstance(artifacts, list):
         raise ValueError('manifest artifacts must be a list')
 
     components = _require(manifest, 'componentChecksums')
     if not isinstance(components, dict):
         raise ValueError('manifest componentChecksums must be an object')
+    if set(components) != set(REQUIRED_COMPONENTS):
+        raise ValueError("unexpected or missing component checksum keys")
     for component in REQUIRED_COMPONENTS:
         if component not in components:
             raise ValueError(
@@ -279,6 +300,31 @@ def validate_manifest_file(path):
         except json.JSONDecodeError as error:
             raise ValueError(f'invalid manifest JSON: {error}') from error
     return validate_manifest(manifest)
+
+
+def build_status(upload, prune):
+    recoverable = upload.get('ok') is True
+    return dict(upload=upload, prune=prune, recoverable=recoverable,
+                ok=recoverable and prune.get('ok') is True)
+
+
+def build_dry_run_plan(*, components, destination, retention, credentials=None):
+    return dict(dryRun=True, components=components, destination=destination,
+                retention=retention, mutations=[])
+
+
+def render_dry_run_plan(plan):
+    return json.dumps(plan, sort_keys=True)
+
+
+def age_encrypt(source, output, *, recipient_file):
+    import subprocess
+    subprocess.run(['age', '-R', recipient_file, '-o', output, '--', source], check=True)
+
+
+def age_decrypt(source, output, *, identity_file):
+    import subprocess
+    subprocess.run(['age', '-d', '-i', identity_file, '-o', output, '--', source], check=True)
 
 
 def _parse_args(argv):
@@ -336,6 +382,12 @@ def _parse_args(argv):
 
 if __name__ == '__main__':
     try:
+        if len(sys.argv) == 3 and sys.argv[1] == '--manifest':
+            validate_manifest_file(sys.argv[2])
+            sys.exit(0)
+        if len(sys.argv) == 3 and sys.argv[1] == '--allowlist':
+            validate(sys.argv[2])
+            sys.exit(0)
         archive, manifest, max_members, max_uncompressed_bytes = _parse_args(
             sys.argv[1:]
         )

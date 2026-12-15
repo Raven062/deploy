@@ -101,11 +101,26 @@ usage() {
   sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'
 }
 
-# Read a string field from the manifest written by backup.sh. The manifest has
-# one "key": "value" pair per line, so a sed match is enough (no jq needed).
+# Read a scalar field or a dotted component checksum key from the JSON manifest.
 manifest_field() {
   local field="$1" file="$2"
-  sed -n "s/^ *\"$field\": *\"\\([^\"]*\\)\".*/\\1/p" "$file" | head -n 1
+  python3 - "$field" "$file" <<'PY'
+import json, sys
+field = sys.argv[1]
+with open(sys.argv[2], encoding='utf8') as source:
+    data = json.load(source)
+root, _, key = field.partition('.')
+paths = {'key': ('storage', 'key'), 'value': ('checksum', 'value'),
+         'method': ('encryption', 'method'), 'pg_version': ('versions', 'postgresServer')}
+value = data.get({'schema_version': 'schemaVersion', 'created_at': 'timestamp'}.get(root, root))
+if root in paths:
+    parent, child = paths[root]
+    value = data.get(parent, {}).get(child, value)
+if key and isinstance(value, dict):
+    value = value.get(key)
+if isinstance(value, (str, int)):
+    print(value)
+PY
 }
 
 # Read a per-component checksum from the manifest's "components" object, e.g.
@@ -116,7 +131,21 @@ manifest_field() {
 # Returns the bare hex digest, or nothing when the component is not recorded.
 manifest_component_sum() {
   local component="$1" file="$2"
-  sed -n "s/^ *\"$component\": *\"sha256:\\([0-9a-f]\\{64\\}\\)\".*/\\1/p" "$file" | head -n 1
+  python3 - "$component" "$file" <<'PY'
+import json, re, sys
+with open(sys.argv[2], encoding='utf8') as source:
+    manifest = json.load(source)
+component = sys.argv[1]
+for section in ('components', 'componentChecksums'):
+    digest = manifest.get(section, {}).get(component)
+    if digest is None and component == 'database.sql.gz':
+        digest = manifest.get(section, {}).get('database')
+    if digest is not None:
+        if not re.fullmatch(r'(?:sha256:)?[0-9a-f]{64}', digest):
+            sys.exit('invalid component checksum')
+        print(digest.split(':')[-1])
+        break
+PY
 }
 
 # Read a JSON string array field from the manifest, one element per line, e.g.
@@ -178,7 +207,7 @@ PY
 verify_component_sum() {
   local component="$1" path="$2" file="$3"
   local expected actual
-  expected="$(manifest_component_sum "$component" "$file")"
+  expected="$(manifest_component_sum "$component" "$file")" || die 2 "invalid checksum for $component"
   if [[ -z "$expected" ]]; then
     log "WARNING: manifest has no checksum for $component; skipping component verification"
     return 0
@@ -213,25 +242,6 @@ database_name_of() {
   fi
 }
 
-# Sourced by bats: expose with_database and manifest_field, then stop.
-if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
-  return 0
-fi
-
-# ---------------------------------------------------------------------------
-# Audit report state
-# ---------------------------------------------------------------------------
-AUDIT_REPORT_PATH=""
-AUDIT_STARTED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-AUDIT_COMPONENTS=()   # "name<TAB>status<TAB>detail"
-AUDIT_VERIFICATIONS=() # "name<TAB>status<TAB>detail"
-AUDIT_TARGET_HOST=""
-AUDIT_TARGET_PORT=""
-AUDIT_TARGET_DB=""
-AUDIT_TARGET_USER=""
-AUDIT_MODE="restore"
-AUDIT_EXIT_CODE=""
-
 audit_component() {
   local name="$1" status="$2" detail="${3:-}"
   AUDIT_COMPONENTS+=("$(printf '%s\t%s\t%s' "$name" "$status" "$(redact_secrets "$detail")")")
@@ -244,6 +254,7 @@ audit_verification() {
 
 # Emit the sanitized JSON audit report. Never includes passwords: target
 # identity is host/port/db/user only and all free-form details are redacted.
+# shellcheck disable=SC2329  # called by cleanup through the EXIT trap
 write_audit_report() {
   [[ -n "$AUDIT_REPORT_PATH" ]] || return 0
   local ended_at
@@ -302,6 +313,356 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
 PY
   log "wrote sanitized audit report to $AUDIT_REPORT_PATH"
 }
+
+preflight_target() {
+  local url="$1" verify_only="$2"
+
+  log "preflight: checking connectivity to target database"
+  if ! PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" \
+       psql "$url" -v ON_ERROR_STOP=1 -X -At -q -c 'SELECT 1' >/dev/null 2>&1; then
+    die 1 "preflight failed: cannot connect to target database (check --database-url / DATABASE_URL, network access and credentials)"
+  fi
+
+  # The dump replays DROP/CREATE statements, so the role needs CREATE on the
+  # target database and on the public schema, plus TRUNCATE/INSERT on any
+  # existing tables it will overwrite.
+  local missing
+  missing="$(psql "$url" -v ON_ERROR_STOP=1 -X -At -q -c "
+    SELECT missing FROM (
+      SELECT 'CREATE on database' AS missing
+       WHERE NOT has_database_privilege(current_user, current_database(), 'CREATE')
+      UNION ALL
+      SELECT 'CREATE on schema public'
+       WHERE NOT has_schema_privilege(current_user, 'public', 'CREATE')
+      UNION ALL
+      SELECT 'TRUNCATE on ' || schemaname || '.' || tablename
+        FROM pg_tables
+       WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+         AND NOT has_table_privilege(current_user, quote_ident(schemaname) || '.' || quote_ident(tablename), 'TRUNCATE')
+      UNION ALL
+      SELECT 'INSERT on ' || schemaname || '.' || tablename
+        FROM pg_tables
+       WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+         AND NOT has_table_privilege(current_user, quote_ident(schemaname) || '.' || quote_ident(tablename), 'INSERT')
+    ) AS checks;
+  " 2>/dev/null)" || die 1 "preflight failed: could not evaluate target database privileges"
+
+  if [[ -n "$missing" ]]; then
+    log "preflight: missing required privileges:"
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && log "  - $line"
+    done <<< "$missing"
+    die 1 "preflight failed: target role lacks required privileges (see above)"
+  fi
+
+  if [[ "$verify_only" == "true" ]]; then
+    log "preflight: checking CREATEDB for --verify-only"
+    local can_create
+    can_create="$(psql "$url" -v ON_ERROR_STOP=1 -X -At -q -c \
+      "SELECT rolcreatedb OR rolsuper FROM pg_roles WHERE rolname = current_user;" 2>/dev/null)" \
+      || die 1 "preflight failed: could not evaluate CREATEDB privilege"
+    if [[ "$can_create" != "t" ]]; then
+      die 1 "preflight failed: --verify-only requires the target role to have CREATEDB"
+    fi
+  fi
+
+  log "preflight: target database OK"
+}
+
+print_plan() {
+  local schema_version created_at pg_version source_db
+  schema_version="$(manifest_field schema_version "$MANIFEST_PATH")"
+  created_at="$(manifest_field created_at "$MANIFEST_PATH")"
+  pg_version="$(manifest_field pg_version "$MANIFEST_PATH")"
+  source_db="$(manifest_field database "$MANIFEST_PATH")"
+
+  printf 'Restore plan\n' >&2
+  printf '============\n' >&2
+  printf 'Backup name:        %s\n' "$BACKUP_NAME" >&2
+  printf 'Storage:            %s://%s/%s\n' "$STORAGE_PROVIDER" "$BUCKET" "$PREFIX" >&2
+  printf 'Archive key:        %s\n' "$ARCHIVE_KEY" >&2
+  printf 'Manifest schema:    %s\n' "${schema_version:-unknown}" >&2
+  printf 'Created at:         %s\n' "${created_at:-unknown}" >&2
+  printf 'Postgres version:   %s\n' "${pg_version:-unknown}" >&2
+  printf 'Source database:    %s\n' "${source_db:-unknown}" >&2
+  printf 'Encryption method:  %s\n' "${ENCRYPTION_METHOD:-unknown}" >&2
+  printf 'Archive checksum:   %s (verified)\n' "$ACTUAL_SUM" >&2
+
+  printf '\nComponents:\n' >&2
+  local dump_sum contracts_sum
+  dump_sum="$(manifest_component_sum "database.sql.gz" "$MANIFEST_PATH")"
+  printf '  database.sql.gz   %s\n' "${dump_sum:+sha256:$dump_sum (verified)}${dump_sum:-no checksum recorded}" >&2
+  if [[ -d "$EXTRACT_DIR/contracts" ]]; then
+    contracts_sum="$(manifest_component_sum "contracts" "$MANIFEST_PATH")"
+    printf '  contracts/        %s\n' "${contracts_sum:+sha256:$contracts_sum (verified)}${contracts_sum:-no checksum recorded}" >&2
+  else
+    printf '  contracts/        not present in archive\n' >&2
+  fi
+  if [[ -f "$EXTRACT_DIR/tables.txt" ]]; then
+    local table_count
+    table_count="$(grep -c . "$EXTRACT_DIR/tables.txt" || true)"
+    printf '  tables.txt        %s table(s) recorded\n' "$table_count" >&2
+  else
+    printf '  tables.txt        not present in archive\n' >&2
+  fi
+
+  printf '\nIntended target:\n' >&2
+  if [[ -n "$TARGET_DATABASE_URL" ]]; then
+    printf '  %s\n' "$(database_name_of "$TARGET_DATABASE_URL")" >&2
+  else
+    printf '  (no target configured; pass --database-url or set DATABASE_URL)\n' >&2
+  fi
+
+  printf '\nPlanned actions:\n' >&2
+  if [[ "$VERIFY_ONLY" == "true" ]]; then
+    printf '  - create a throwaway verification database and restore into it\n' >&2
+    printf '  - compare restored tables against the backup table list\n' >&2
+    printf '  - drop the throwaway database\n' >&2
+  else
+    printf '  - restore over the target database (DROP ... IF EXISTS)\n' >&2
+    local sql_file="${POST_RESTORE_SQL_ARG:-${CONTRACT_STATE_FILE:-}}"
+    if [[ "$SKIP_CONTRACT_STATE" == "true" ]]; then
+      printf '  - skip post-restore SQL (--skip-contract-state)\n' >&2
+    elif [[ -n "$sql_file" ]]; then
+      printf '  - apply post-restore SQL from %s\n' "$sql_file" >&2
+    else
+      printf '  - no post-restore SQL configured\n' >&2
+    fi
+  fi
+
+  printf '\nPlan only: no database writes were performed.\n' >&2
+}
+
+psql_exec() {
+  local url="$1"
+  shift
+  PGOPTIONS="${PGOPTIONS:-} -c lock_timeout=${RESTORE_LOCK_TIMEOUT} -c statement_timeout=${RESTORE_STATEMENT_TIMEOUT}" \
+    psql "$url" -v ON_ERROR_STOP=1 -q -X "$@"
+}
+
+check_extensions() {
+  local url="$1"
+  local required=()
+  local ext
+  if [[ -n "$RESTORE_REQUIRED_EXTENSIONS" ]]; then
+    IFS=',' read -r -a required <<< "$RESTORE_REQUIRED_EXTENSIONS"
+  fi
+  while IFS= read -r ext; do
+    [[ -n "$ext" ]] && required+=("$ext")
+  done < <(manifest_string_array "extensions" "$MANIFEST_PATH")
+
+  # Trim whitespace and drop empties.
+  local cleaned=()
+  for ext in "${required[@]:-}"; do
+    ext="$(printf '%s' "$ext" | tr -d '[:space:]')"
+    [[ -n "$ext" ]] && cleaned+=("$ext")
+  done
+  required=("${cleaned[@]:-}")
+
+  if [[ "${#required[@]}" -eq 0 || -z "${required[0]:-}" ]]; then
+    log "no required extensions configured; skipping extension pre-flight"
+    audit_verification "extensions" "skipped" "no required extensions configured"
+    return 0
+  fi
+
+  log "pre-flight: checking ${#required[@]} required extension(s) on target"
+  local can_create
+  can_create="$(psql_exec "$url" -At -c \
+    "SELECT has_database_privilege(current_database(), 'CREATE');" 2>/dev/null || echo "f")"
+
+  local missing=() unavailable=() present=() problems=0
+  for ext in "${required[@]}"; do
+    local installed available
+    installed="$(psql_exec "$url" -At -c \
+      "SELECT 1 FROM pg_extension WHERE extname = '$ext';" 2>/dev/null || true)"
+    if [[ -n "$installed" ]]; then
+      present+=("$ext")
+      continue
+    fi
+    available="$(psql_exec "$url" -At -c \
+      "SELECT 1 FROM pg_available_extensions WHERE name = '$ext';" 2>/dev/null || true)"
+    if [[ -z "$available" ]]; then
+      unavailable+=("$ext")
+      problems=1
+    elif [[ "$can_create" != "t" ]]; then
+      missing+=("$ext")
+      problems=1
+    else
+      missing+=("$ext")
+    fi
+  done
+
+  if [[ "${#present[@]}" -gt 0 && -n "${present[0]:-}" ]]; then
+    log "extensions already installed: ${present[*]}"
+  fi
+  if [[ "${#missing[@]}" -gt 0 && -n "${missing[0]:-}" ]]; then
+    log "extensions to be created by restore: ${missing[*]}"
+  fi
+  if [[ "${#unavailable[@]}" -gt 0 && -n "${unavailable[0]:-}" ]]; then
+    log "ERROR: extensions not available on target: ${unavailable[*]}"
+    log "  -> install the extension packages on the target server (e.g. postgresql-contrib) or remove them from RESTORE_REQUIRED_EXTENSIONS"
+  fi
+  if [[ "$can_create" != "t" ]]; then
+    log "ERROR: current role lacks CREATE privilege on the target database; CREATE EXTENSION will fail"
+    log "  -> grant CREATE on the database to the restore role or pre-create the extensions as a superuser"
+    problems=1
+  fi
+
+  if [[ "$problems" -ne 0 ]]; then
+    audit_verification "extensions" "failed" "missing=${missing[*]:-} unavailable=${unavailable[*]:-} can_create=$can_create"
+    die 6 "pre-flight extension check failed; aborting before applying destructive SQL"
+  fi
+  audit_verification "extensions" "ok" "required=${required[*]} installed=${present[*]:-none}"
+}
+
+critical_table_specs() {
+  local raw="$1"
+  local spec
+  IFS=',' read -r -a _specs <<< "$raw"
+  for spec in "${_specs[@]:-}"; do
+    spec="$(printf '%s' "$spec" | tr -d '[:space:]')"
+    [[ -n "$spec" ]] || continue
+    if [[ "$spec" =~ ^([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)(>=|<=|=)([0-9]+)$ ]]; then
+      printf '%s\t%s\t%s\t%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"
+    else
+      log "WARNING: ignoring malformed critical-table spec: $spec"
+    fi
+  done
+}
+
+verify_critical_tables() {
+  local url="$1"
+  local specs=""
+  [[ -n "$RESTORE_CRITICAL_TABLES" ]] && specs="$RESTORE_CRITICAL_TABLES"
+  local recorded="$EXTRACT_DIR/critical-tables.txt"
+  if [[ -f "$recorded" ]]; then
+    local extra
+    extra="$(grep -vE '^[[:space:]]*(#|$)' "$recorded" | paste -sd, -)"
+    if [[ -n "$extra" ]]; then
+      specs="${specs:+$specs,}$extra"
+    fi
+  fi
+
+  if [[ -z "$specs" ]]; then
+    log "no critical tables configured; skipping row-count verification"
+    audit_verification "critical_tables" "skipped" "no critical tables configured"
+    return 0
+  fi
+
+  log "verifying critical table row counts"
+  local mismatch=0
+  local schema table op expected actual ok
+  while IFS=$'\t' read -r schema table op expected; do
+    [[ -n "$schema" ]] || continue
+    if ! actual="$(psql_exec "$url" -At -c "SELECT count(*) FROM \"$schema\".\"$table\";" 2>/dev/null)"; then
+      log "ERROR: critical table $schema.$table is missing or unreadable after restore"
+      audit_verification "critical_table:$schema.$table" "failed" "missing or unreadable"
+      mismatch=1
+      continue
+    fi
+    ok=0
+    case "$op" in
+      "=")  [[ "$actual" -eq "$expected" ]] && ok=1 ;;
+      ">=") [[ "$actual" -ge "$expected" ]] && ok=1 ;;
+      "<=") [[ "$actual" -le "$expected" ]] && ok=1 ;;
+    esac
+    if [[ "$ok" -eq 1 ]]; then
+      log "critical table $schema.$table: $actual rows (expected $op $expected) OK"
+      audit_verification "critical_table:$schema.$table" "ok" "actual=$actual expected=$op$expected"
+    else
+      log "ERROR: critical table $schema.$table: $actual rows, expected $op $expected"
+      audit_verification "critical_table:$schema.$table" "failed" "actual=$actual expected=$op$expected"
+      mismatch=1
+    fi
+  done < <(critical_table_specs "$specs")
+
+  if [[ "$mismatch" -ne 0 ]]; then
+    die 5 "verification failed: critical table row counts do not match expectations"
+  fi
+}
+
+verify_grants() {
+  local url="$1"
+  if [[ "$VERIFY_GRANTS" != "true" ]]; then
+    return 0
+  fi
+  log "verifying grants for application role '$APP_DB_ROLE'"
+
+  # Prefer the table list recorded at backup time; fall back to every
+  # non-system table currently in the database.
+  local tables=""
+  local expected_list="$EXTRACT_DIR/tables.txt"
+  if [[ -f "$expected_list" ]]; then
+    tables="$(grep -v '^[[:space:]]*$' "$expected_list" || true)"
+  fi
+  if [[ -z "$tables" ]]; then
+    log "no tables.txt in backup; checking all non-system tables"
+    tables="$(psql_exec "$url" -At -c \
+      "SELECT schemaname || '.' || tablename FROM pg_tables
+        WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+        ORDER BY 1;")"
+  fi
+
+  if [[ -z "$tables" ]]; then
+    log "WARNING: no tables found to check grants against"
+    return 0
+  fi
+
+  local role_exists
+  role_exists="$(psql_exec "$url" -At -c \
+    "SELECT 1 FROM pg_roles WHERE rolname = '$APP_DB_ROLE';")"
+  if [[ "$role_exists" != "1" ]]; then
+    die 5 "verification failed: application role '$APP_DB_ROLE' does not exist in the restored database"
+  fi
+
+  local mismatch=0 table schema name priv missing
+  while IFS= read -r table; do
+    [[ -n "$table" ]] || continue
+    schema="${table%%.*}"
+    name="${table#*.}"
+    missing=""
+    for priv in SELECT INSERT UPDATE DELETE; do
+      local allowed
+      allowed="$(psql_exec "$url" -At -c \
+        "SELECT has_table_privilege('$APP_DB_ROLE', '\"$schema\".\"$name\"', '$priv');")"
+      if [[ "$allowed" != "t" ]]; then
+        missing+="${missing:+, }$priv"
+      fi
+    done
+    if [[ -n "$missing" ]]; then
+      log "ERROR: role '$APP_DB_ROLE' lacks $missing on $table"
+      mismatch=1
+    else
+      log "grants OK for $table"
+    fi
+  done <<< "$tables"
+
+  if [[ "$mismatch" -ne 0 ]]; then
+    die 5 "verification failed: application role '$APP_DB_ROLE' is missing required table privileges (re-apply ownership/grants manually; this script does not grant them)"
+  fi
+
+  log "grant verification passed for role '$APP_DB_ROLE'"
+}
+
+# Sourcing defines helpers without running a restore.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
+# ---------------------------------------------------------------------------
+# Audit report state
+# ---------------------------------------------------------------------------
+AUDIT_REPORT_PATH=""
+AUDIT_STARTED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+AUDIT_COMPONENTS=()   # "name<TAB>status<TAB>detail"
+AUDIT_VERIFICATIONS=() # "name<TAB>status<TAB>detail"
+AUDIT_TARGET_HOST=""
+AUDIT_TARGET_PORT=""
+AUDIT_TARGET_DB=""
+AUDIT_TARGET_USER=""
+AUDIT_MODE="restore"
+AUDIT_EXIT_CODE=""
+
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -427,7 +788,10 @@ fi
 IFS=$'\t' read -r AUDIT_TARGET_HOST AUDIT_TARGET_PORT AUDIT_TARGET_DB AUDIT_TARGET_USER \
   <<< "$(parse_db_identity "$TARGET_DATABASE_URL")"
 
-for tool in psql gzip tar sha256sum python3; do
+if [[ "$PLAN_ONLY" != "true" ]]; then
+  command -v psql >/dev/null 2>&1 || die 1 "required tool not found: psql"
+fi
+for tool in gzip tar sha256sum python3; do
   command -v "$tool" >/dev/null 2>&1 || die 1 "required tool not found: $tool"
 done
 
@@ -452,60 +816,6 @@ esac
 # unreachable or the role lacks the privileges the restore needs. This keeps
 # expensive work (and decrypted staging artifacts) from being produced for a
 # target that cannot accept the restore.
-preflight_target() {
-  local url="$1" verify_only="$2"
-
-  log "preflight: checking connectivity to target database"
-  if ! PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-10}" \
-       psql "$url" -v ON_ERROR_STOP=1 -X -At -q -c 'SELECT 1' >/dev/null 2>&1; then
-    die 1 "preflight failed: cannot connect to target database (check --database-url / DATABASE_URL, network access and credentials)"
-  fi
-
-  # The dump replays DROP/CREATE statements, so the role needs CREATE on the
-  # target database and on the public schema, plus TRUNCATE/INSERT on any
-  # existing tables it will overwrite.
-  local missing
-  missing="$(psql "$url" -v ON_ERROR_STOP=1 -X -At -q -c "
-    SELECT missing FROM (
-      SELECT 'CREATE on database' AS missing
-       WHERE NOT has_database_privilege(current_user, current_database(), 'CREATE')
-      UNION ALL
-      SELECT 'CREATE on schema public'
-       WHERE NOT has_schema_privilege(current_user, 'public', 'CREATE')
-      UNION ALL
-      SELECT 'TRUNCATE on ' || schemaname || '.' || tablename
-        FROM pg_tables
-       WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
-         AND NOT has_table_privilege(current_user, quote_ident(schemaname) || '.' || quote_ident(tablename), 'TRUNCATE')
-      UNION ALL
-      SELECT 'INSERT on ' || schemaname || '.' || tablename
-        FROM pg_tables
-       WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
-         AND NOT has_table_privilege(current_user, quote_ident(schemaname) || '.' || quote_ident(tablename), 'INSERT')
-    ) AS checks;
-  " 2>/dev/null)" || die 1 "preflight failed: could not evaluate target database privileges"
-
-  if [[ -n "$missing" ]]; then
-    log "preflight: missing required privileges:"
-    while IFS= read -r line; do
-      [[ -n "$line" ]] && log "  - $line"
-    done <<< "$missing"
-    die 1 "preflight failed: target role lacks required privileges (see above)"
-  fi
-
-  if [[ "$verify_only" == "true" ]]; then
-    log "preflight: checking CREATEDB for --verify-only"
-    local can_create
-    can_create="$(psql "$url" -v ON_ERROR_STOP=1 -X -At -q -c \
-      "SELECT rolcreatedb OR rolsuper FROM pg_roles WHERE rolname = current_user;" 2>/dev/null)" \
-      || die 1 "preflight failed: could not evaluate CREATEDB privilege"
-    if [[ "$can_create" != "t" ]]; then
-      die 1 "preflight failed: --verify-only requires the target role to have CREATEDB"
-    fi
-  fi
-
-  log "preflight: target database OK"
-}
 
 # ---------------------------------------------------------------------------
 # Working directory
@@ -607,7 +917,9 @@ latest_backup_name() {
 # ---------------------------------------------------------------------------
 # Preflight the target before any download or decryption work
 # ---------------------------------------------------------------------------
-preflight_target "$TARGET_DATABASE_URL" "$VERIFY_ONLY"
+if [[ "$PLAN_ONLY" != "true" ]]; then
+  preflight_target "$TARGET_DATABASE_URL" "$VERIFY_ONLY"
+fi
 
 # ---------------------------------------------------------------------------
 # Download, verify, decrypt, extract
@@ -704,8 +1016,11 @@ if [[ -d "$EXTRACT_DIR/contracts" ]]; then
   log "contract state snapshots extracted to $EXTRACT_DIR/contracts (use --keep-work-dir to inspect)"
   CONTRACTS_SUM="$(manifest_component_sum "contracts" "$MANIFEST_PATH")"
   if [[ -n "$CONTRACTS_SUM" ]]; then
-    CONTRACTS_ACTUAL="$(cd "$EXTRACT_DIR" && find contracts -type f -print0 \
-      | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')"
+    CONTRACTS_ACTUAL="$(cd "$EXTRACT_DIR" && tar --sort=name --owner=0 --group=0 --numeric-owner -cf - contracts | sha256sum | awk '{print $1}')"
+    if [[ "$CONTRACTS_SUM" != "$CONTRACTS_ACTUAL" ]]; then
+      # Earlier archives included uid/gid and user/group names in the digest.
+      CONTRACTS_ACTUAL="$(cd "$EXTRACT_DIR" && tar --sort=name -cf - contracts | sha256sum | awk '{print $1}')"
+    fi
     if [[ "$CONTRACTS_SUM" != "$CONTRACTS_ACTUAL" ]]; then
       die 2 "component checksum mismatch for contracts: expected $CONTRACTS_SUM, got $CONTRACTS_ACTUAL"
     fi
@@ -720,69 +1035,6 @@ fi
 # ---------------------------------------------------------------------------
 # Report what a restore would do without writing to any database. Everything
 # below is read-only: no CREATE DATABASE, no psql restore, no post-restore SQL.
-print_plan() {
-  local schema_version created_at pg_version source_db
-  schema_version="$(manifest_field schema_version "$MANIFEST_PATH")"
-  created_at="$(manifest_field created_at "$MANIFEST_PATH")"
-  pg_version="$(manifest_field pg_version "$MANIFEST_PATH")"
-  source_db="$(manifest_field database "$MANIFEST_PATH")"
-
-  printf 'Restore plan\n' >&2
-  printf '============\n' >&2
-  printf 'Backup name:        %s\n' "$BACKUP_NAME" >&2
-  printf 'Storage:            %s://%s/%s\n' "$STORAGE_PROVIDER" "$BUCKET" "$PREFIX" >&2
-  printf 'Archive key:        %s\n' "$ARCHIVE_KEY" >&2
-  printf 'Manifest schema:    %s\n' "${schema_version:-unknown}" >&2
-  printf 'Created at:         %s\n' "${created_at:-unknown}" >&2
-  printf 'Postgres version:   %s\n' "${pg_version:-unknown}" >&2
-  printf 'Source database:    %s\n' "${source_db:-unknown}" >&2
-  printf 'Encryption method:  %s\n' "${ENCRYPTION_METHOD:-unknown}" >&2
-  printf 'Archive checksum:   %s (verified)\n' "$ACTUAL_SUM" >&2
-
-  printf '\nComponents:\n' >&2
-  local dump_sum contracts_sum
-  dump_sum="$(manifest_component_sum "database.sql.gz" "$MANIFEST_PATH")"
-  printf '  database.sql.gz   %s\n' "${dump_sum:+sha256:$dump_sum (verified)}${dump_sum:-no checksum recorded}" >&2
-  if [[ -d "$EXTRACT_DIR/contracts" ]]; then
-    contracts_sum="$(manifest_component_sum "contracts" "$MANIFEST_PATH")"
-    printf '  contracts/        %s\n' "${contracts_sum:+sha256:$contracts_sum (verified)}${contracts_sum:-no checksum recorded}" >&2
-  else
-    printf '  contracts/        not present in archive\n' >&2
-  fi
-  if [[ -f "$EXTRACT_DIR/tables.txt" ]]; then
-    local table_count
-    table_count="$(grep -c . "$EXTRACT_DIR/tables.txt" || true)"
-    printf '  tables.txt        %s table(s) recorded\n' "$table_count" >&2
-  else
-    printf '  tables.txt        not present in archive\n' >&2
-  fi
-
-  printf '\nIntended target:\n' >&2
-  if [[ -n "$TARGET_DATABASE_URL" ]]; then
-    printf '  %s\n' "$(database_name_of "$TARGET_DATABASE_URL")" >&2
-  else
-    printf '  (no target configured; pass --database-url or set DATABASE_URL)\n' >&2
-  fi
-
-  printf '\nPlanned actions:\n' >&2
-  if [[ "$VERIFY_ONLY" == "true" ]]; then
-    printf '  - create a throwaway verification database and restore into it\n' >&2
-    printf '  - compare restored tables against the backup table list\n' >&2
-    printf '  - drop the throwaway database\n' >&2
-  else
-    printf '  - restore over the target database (DROP ... IF EXISTS)\n' >&2
-    local sql_file="${POST_RESTORE_SQL_ARG:-${CONTRACT_STATE_FILE:-}}"
-    if [[ "$SKIP_CONTRACT_STATE" == "true" ]]; then
-      printf '  - skip post-restore SQL (--skip-contract-state)\n' >&2
-    elif [[ -n "$sql_file" ]]; then
-      printf '  - apply post-restore SQL from %s\n' "$sql_file" >&2
-    else
-      printf '  - no post-restore SQL configured\n' >&2
-    fi
-  fi
-
-  printf '\nPlan only: no database writes were performed.\n' >&2
-}
 
 if [[ "$PLAN_ONLY" == "true" ]]; then
   print_plan
@@ -794,12 +1046,6 @@ fi
 # ---------------------------------------------------------------------------
 # Every restore session gets bounded lock/statement timeouts so a conflicting
 # active session cannot leave an unattended restore waiting indefinitely.
-psql_exec() {
-  local url="$1"
-  shift
-  PGOPTIONS="${PGOPTIONS:-} -c lock_timeout=${RESTORE_LOCK_TIMEOUT} -c statement_timeout=${RESTORE_STATEMENT_TIMEOUT}" \
-    psql "$url" -v ON_ERROR_STOP=1 -q -X "$@"
-}
 
 restore_into() {
   local url="$1"
@@ -823,80 +1069,6 @@ restore_into() {
 # ---------------------------------------------------------------------------
 # Inventory required extensions (env + manifest) and compare them with target
 # availability and CREATE privilege. Aborts with actionable diagnostics.
-check_extensions() {
-  local url="$1"
-  local required=()
-  local ext
-  if [[ -n "$RESTORE_REQUIRED_EXTENSIONS" ]]; then
-    IFS=',' read -r -a required <<< "$RESTORE_REQUIRED_EXTENSIONS"
-  fi
-  while IFS= read -r ext; do
-    [[ -n "$ext" ]] && required+=("$ext")
-  done < <(manifest_string_array "extensions" "$MANIFEST_PATH")
-
-  # Trim whitespace and drop empties.
-  local cleaned=()
-  for ext in "${required[@]:-}"; do
-    ext="$(printf '%s' "$ext" | tr -d '[:space:]')"
-    [[ -n "$ext" ]] && cleaned+=("$ext")
-  done
-  required=("${cleaned[@]:-}")
-
-  if [[ "${#required[@]}" -eq 0 || -z "${required[0]:-}" ]]; then
-    log "no required extensions configured; skipping extension pre-flight"
-    audit_verification "extensions" "skipped" "no required extensions configured"
-    return 0
-  fi
-
-  log "pre-flight: checking ${#required[@]} required extension(s) on target"
-  local can_create
-  can_create="$(psql_exec "$url" -At -c \
-    "SELECT has_database_privilege(current_database(), 'CREATE');" 2>/dev/null || echo "f")"
-
-  local missing=() unavailable=() present=() problems=0
-  for ext in "${required[@]}"; do
-    local installed available
-    installed="$(psql_exec "$url" -At -c \
-      "SELECT 1 FROM pg_extension WHERE extname = '$ext';" 2>/dev/null || true)"
-    if [[ -n "$installed" ]]; then
-      present+=("$ext")
-      continue
-    fi
-    available="$(psql_exec "$url" -At -c \
-      "SELECT 1 FROM pg_available_extensions WHERE name = '$ext';" 2>/dev/null || true)"
-    if [[ -z "$available" ]]; then
-      unavailable+=("$ext")
-      problems=1
-    elif [[ "$can_create" != "t" ]]; then
-      missing+=("$ext")
-      problems=1
-    else
-      missing+=("$ext")
-    fi
-  done
-
-  if [[ "${#present[@]}" -gt 0 && -n "${present[0]:-}" ]]; then
-    log "extensions already installed: ${present[*]}"
-  fi
-  if [[ "${#missing[@]}" -gt 0 && -n "${missing[0]:-}" ]]; then
-    log "extensions to be created by restore: ${missing[*]}"
-  fi
-  if [[ "${#unavailable[@]}" -gt 0 && -n "${unavailable[0]:-}" ]]; then
-    log "ERROR: extensions not available on target: ${unavailable[*]}"
-    log "  -> install the extension packages on the target server (e.g. postgresql-contrib) or remove them from RESTORE_REQUIRED_EXTENSIONS"
-  fi
-  if [[ "$can_create" != "t" ]]; then
-    log "ERROR: current role lacks CREATE privilege on the target database; CREATE EXTENSION will fail"
-    log "  -> grant CREATE on the database to the restore role or pre-create the extensions as a superuser"
-    problems=1
-  fi
-
-  if [[ "$problems" -ne 0 ]]; then
-    audit_verification "extensions" "failed" "missing=${missing[*]:-} unavailable=${unavailable[*]:-} can_create=$can_create"
-    die 6 "pre-flight extension check failed; aborting before applying destructive SQL"
-  fi
-  audit_verification "extensions" "ok" "required=${required[*]} installed=${present[*]:-none}"
-}
 
 # ---------------------------------------------------------------------------
 # Critical-table row-count verification
@@ -904,71 +1076,7 @@ check_extensions() {
 # Parse "schema.table=count" or "schema.table>=count" / "<=count" specs into
 # lines of "schema<TAB>table<TAB>op<TAB>expected". Sources: RESTORE_CRITICAL_TABLES
 # and critical-tables.txt in the backup archive (recorded at backup time).
-critical_table_specs() {
-  local raw="$1"
-  local spec
-  IFS=',' read -r -a _specs <<< "$raw"
-  for spec in "${_specs[@]:-}"; do
-    spec="$(printf '%s' "$spec" | tr -d '[:space:]')"
-    [[ -n "$spec" ]] || continue
-    if [[ "$spec" =~ ^([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)(>=|<=|=)([0-9]+)$ ]]; then
-      printf '%s\t%s\t%s\t%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"
-    else
-      log "WARNING: ignoring malformed critical-table spec: $spec"
-    fi
-  done
-}
 
-verify_critical_tables() {
-  local url="$1"
-  local specs=""
-  [[ -n "$RESTORE_CRITICAL_TABLES" ]] && specs="$RESTORE_CRITICAL_TABLES"
-  local recorded="$EXTRACT_DIR/critical-tables.txt"
-  if [[ -f "$recorded" ]]; then
-    local extra
-    extra="$(grep -vE '^[[:space:]]*(#|$)' "$recorded" | paste -sd, -)"
-    if [[ -n "$extra" ]]; then
-      specs="${specs:+$specs,}$extra"
-    fi
-  fi
-
-  if [[ -z "$specs" ]]; then
-    log "no critical tables configured; skipping row-count verification"
-    audit_verification "critical_tables" "skipped" "no critical tables configured"
-    return 0
-  fi
-
-  log "verifying critical table row counts"
-  local mismatch=0
-  local schema table op expected actual ok
-  while IFS=$'\t' read -r schema table op expected; do
-    [[ -n "$schema" ]] || continue
-    if ! actual="$(psql_exec "$url" -At -c "SELECT count(*) FROM \"$schema\".\"$table\";" 2>/dev/null)"; then
-      log "ERROR: critical table $schema.$table is missing or unreadable after restore"
-      audit_verification "critical_table:$schema.$table" "failed" "missing or unreadable"
-      mismatch=1
-      continue
-    fi
-    ok=0
-    case "$op" in
-      "=")  [[ "$actual" -eq "$expected" ]] && ok=1 ;;
-      ">=") [[ "$actual" -ge "$expected" ]] && ok=1 ;;
-      "<=") [[ "$actual" -le "$expected" ]] && ok=1 ;;
-    esac
-    if [[ "$ok" -eq 1 ]]; then
-      log "critical table $schema.$table: $actual rows (expected $op $expected) OK"
-      audit_verification "critical_table:$schema.$table" "ok" "actual=$actual expected=$op$expected"
-    else
-      log "ERROR: critical table $schema.$table: $actual rows, expected $op $expected"
-      audit_verification "critical_table:$schema.$table" "failed" "actual=$actual expected=$op$expected"
-      mismatch=1
-    fi
-  done < <(critical_table_specs "$specs")
-
-  if [[ "$mismatch" -ne 0 ]]; then
-    die 5 "verification failed: critical table row counts do not match expectations"
-  fi
-}
 
 apply_contract_state() {
   local url="$1"
@@ -993,68 +1101,6 @@ apply_contract_state() {
 # ownership and privileges, so after a restore the role may not own or have
 # grants on the tables it needs. This check is read-only: it never grants
 # anything (and never elevates the role to superuser).
-verify_grants() {
-  local url="$1"
-  if [[ "$VERIFY_GRANTS" != "true" ]]; then
-    return 0
-  fi
-  log "verifying grants for application role '$APP_DB_ROLE'"
-
-  # Prefer the table list recorded at backup time; fall back to every
-  # non-system table currently in the database.
-  local tables=""
-  local expected_list="$EXTRACT_DIR/tables.txt"
-  if [[ -f "$expected_list" ]]; then
-    tables="$(grep -v '^[[:space:]]*$' "$expected_list" || true)"
-  fi
-  if [[ -z "$tables" ]]; then
-    log "no tables.txt in backup; checking all non-system tables"
-    tables="$(psql_exec "$url" -At -c \
-      "SELECT schemaname || '.' || tablename FROM pg_tables
-        WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
-        ORDER BY 1;")"
-  fi
-
-  if [[ -z "$tables" ]]; then
-    log "WARNING: no tables found to check grants against"
-    return 0
-  fi
-
-  local role_exists
-  role_exists="$(psql_exec "$url" -At -c \
-    "SELECT 1 FROM pg_roles WHERE rolname = '$APP_DB_ROLE';")"
-  if [[ "$role_exists" != "1" ]]; then
-    die 5 "verification failed: application role '$APP_DB_ROLE' does not exist in the restored database"
-  fi
-
-  local mismatch=0 table schema name priv missing
-  while IFS= read -r table; do
-    [[ -n "$table" ]] || continue
-    schema="${table%%.*}"
-    name="${table#*.}"
-    missing=""
-    for priv in SELECT INSERT UPDATE DELETE; do
-      local allowed
-      allowed="$(psql_exec "$url" -At -c \
-        "SELECT has_table_privilege('$APP_DB_ROLE', '\"$schema\".\"$name\"', '$priv');")"
-      if [[ "$allowed" != "t" ]]; then
-        missing+="${missing:+, }$priv"
-      fi
-    done
-    if [[ -n "$missing" ]]; then
-      log "ERROR: role '$APP_DB_ROLE' lacks $missing on $table"
-      mismatch=1
-    else
-      log "grants OK for $table"
-    fi
-  done <<< "$tables"
-
-  if [[ "$mismatch" -ne 0 ]]; then
-    die 5 "verification failed: application role '$APP_DB_ROLE' is missing required table privileges (re-apply ownership/grants manually; this script does not grant them)"
-  fi
-
-  log "grant verification passed for role '$APP_DB_ROLE'"
-}
 
 # ---------------------------------------------------------------------------
 # Verification mode
