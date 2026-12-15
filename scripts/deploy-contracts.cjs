@@ -1046,7 +1046,7 @@ async function fetchOnChainWasmHash(server, contractId) {
   if (!ledgerEntries || !ledgerEntries.val) return null;
 
   const executable = ledgerEntries.val.value?.val?.value?.executable;
-  const wasmHash = executable?.wasmHash ?? executable?.value?.();
+  const wasmHash = executable?.wasmHash ?? executable?.value;
   if (!wasmHash) return null;
   return Buffer.from(wasmHash).toString('hex');
 }

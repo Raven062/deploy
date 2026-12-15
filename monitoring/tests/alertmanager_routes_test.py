@@ -18,5 +18,9 @@ for labels, receivers in [
     (["severity=drill"], ["drill-receiver"]),
     (["severity=critical", "drill=true"], ["drill-receiver"]),
 ]:
-    subprocess.run(["amtool", "config", "routes", "test", "--config.file=" + path,
-                    *["--verify.receivers=" + name for name in receivers], *labels], check=True)
+    output = subprocess.check_output(
+        ["amtool", "config", "routes", "test", "--config.file=" + path, *labels],
+        text=True,
+    )
+    actual = sorted(name.strip() for name in output.strip().split(","))
+    assert actual == sorted(receivers), (labels, actual, receivers)

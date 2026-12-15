@@ -28,7 +28,7 @@ globalThis.fetch = async (url) => {
   if (scenario.throw) throw new Error(scenario.throw);
 
   const body = scenario.json ? JSON.stringify(scenario.json) : (scenario.text ?? '');
-  return new Response([204, 205, 304].includes(scenario.status) ? null : body, {
+  return new globalThis.Response([204, 205, 304].includes(scenario.status) ? null : body, {
     status: scenario.status,
     headers: {
       'content-type': scenario.json ? 'application/json' : 'text/plain',
