@@ -65,6 +65,9 @@ function parseArgs(argv) {
   return opts;
 }
 
+const OPTS = parseArgs(process.argv.slice(2));
+const EXPECTED_NETWORK = (process.env.EXPECTED_NETWORK ?? "testnet").trim().toLowerCase();
+const EXPECTED_CONTRACT_ID = process.env.EXPECTED_CONTRACT_ID ?? null;
 // ── Configuration validation (runs before any network calls) ────────────────
 
 function configError(message) {
@@ -72,6 +75,14 @@ function configError(message) {
   process.exit(1);
 }
 
+if (!EXPECTED_NETWORK) {
+  configError("EXPECTED_NETWORK must not be empty.");
+}
+
+// Normalize a network identifier for exact comparison (trim + lowercase).
+function normalizeNetwork(value) {
+  return String(value ?? "").trim().toLowerCase();
+}
 let OPTS;
 try {
   OPTS = parseArgs(process.argv.slice(2));
@@ -300,8 +311,8 @@ await check("On-chain registry reachable", async () => {
 
   const network = d.network ?? d.networkPassphrase ?? d.network_passphrase;
   if (network !== undefined && network !== null) {
-    const actual = String(network).toLowerCase();
-    if (!actual.includes(EXPECTED_NETWORK)) {
+    const actual = normalizeNetwork(network);
+    if (actual !== EXPECTED_NETWORK) {
       throw new Error(
         `Registry network mismatch: expected '${EXPECTED_NETWORK}', got '${network}'`
       );
@@ -457,7 +468,7 @@ if (OPTS.frontendUrl) {
     if (!network) {
       throw new Error("Frontend config.js does not expose a network value");
     }
-    if (!network.toLowerCase().includes(EXPECTED_NETWORK)) {
+    if (normalizeNetwork(network) !== EXPECTED_NETWORK) {
       throw new Error(
         `Frontend network mismatch: expected '${EXPECTED_NETWORK}', got '${network}'`
       );
