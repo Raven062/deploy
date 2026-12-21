@@ -417,3 +417,179 @@ test('06-smoke-test.js fails cross-origin redirect without forwarding X-Admin-Ke
     );
   }
 });
+
+test('06-smoke-test.js --frontend-url rejects a case-only network difference', () => {
+  const configJs = `window.APP_CONFIG = ${JSON.stringify({
+    network: 'TESTNET',
+    apiBase: 'http://stub.local:3000',
+  })};`;
+  const { status, stdout, stderr } = runWithStub(
+    SMOKE_SCRIPT,
+    smokeScenario({ tail: [{ status: 200, text: configJs }] }),
+    {
+      FRONTEND_URL: 'http://frontend.local',
+      EXPECTED_NETWORK: 'testnet',
+    }
+  );
+
+  assert.equal(status, 1);
+  assert.match(stderr, /frontend/i);
+  assert.match(stderr, /network/i);
+  assert.match(stdout, /6 passed  \/  1 failed/);
+});
+
+test('06-smoke-test.js --frontend-url rejects a prefixed near-match network', () => {
+  const configJs = `window.APP_CONFIG = ${JSON.stringify({
+    network: 'not-testnet',
+    apiBase: 'http://stub.local:3000',
+  })};`;
+  const { status, stdout, stderr } = runWithStub(
+    SMOKE_SCRIPT,
+    smokeScenario({ tail: [{ status: 200, text: configJs }] }),
+    {
+      FRONTEND_URL: 'http://frontend.local',
+      EXPECTED_NETWORK: 'testnet',
+    }
+  );
+
+  assert.equal(status, 1);
+  assert.match(stderr, /frontend/i);
+  assert.match(stderr, /network/i);
+  assert.match(stdout, /6 passed  \/  1 failed/);
+});
+
+test('06-smoke-test.js --frontend-url rejects a genuinely different network', () => {
+  const configJs = `window.APP_CONFIG = ${JSON.stringify({
+    network: 'public',
+    apiBase: 'http://stub.local:3000',
+  })};`;
+  const { status, stdout, stderr } = runWithStub(
+    SMOKE_SCRIPT,
+    smokeScenario({ tail: [{ status: 200, text: configJs }] }),
+    {
+      FRONTEND_URL: 'http://frontend.local',
+      EXPECTED_NETWORK: 'testnet',
+    }
+  );
+
+  assert.equal(status, 1);
+  assert.match(stderr, /frontend/i);
+  assert.match(stderr, /network/i);
+  assert.match(stdout, /6 passed  \/  1 failed/);
+});
+
+test('05-seed-catalog.js fails when the final catalog is missing an expected resource', () => {
+  const { status, stdout, stderr } = runWithStub(SEED_SCRIPT, [
+    { status: 200, json: { resources: [] } },
+    { status: 200, json: { apiKey: 'pub1_api_key_123456' } },
+    { status: 200, json: { apiKey: 'pub2_api_key_654321' } },
+    { status: 200, json: { id: 'res-1', accessUrl: 'http://stub.local:3000/resources/res-1' } },
+    { status: 200, json: { id: 'res-2', accessUrl: 'http://stub.local:3000/resources/res-2' } },
+    { status: 200, json: { id: 'res-3', accessUrl: 'http://stub.local:3000/resources/res-3' } },
+    // Full-sized catalog (3 entries) but one expected resource is missing.
+    {
+      status: 200,
+      json: {
+        resources: [
+          { id: 'res-1', title: 'Resource One' },
+          { id: 'res-2', title: 'Resource Two' },
+          { id: 'res-other', title: 'Unrelated Resource' },
+        ],
+      },
+    },
+  ]);
+
+  assert.notEqual(status, 0);
+  assert.match(stdout + stderr, /missing/i);
+  assert.match(stdout + stderr, /res-3/);
+});
+
+test('05-seed-catalog.js aborts before writes when the catalog response is HTML', () => {
+  const { status, stderr, requested } = runWithStub(SEED_SCRIPT, [
+    { status: 200, text: '<html><body>SPA fallback</body></html>' },
+  ]);
+
+  assert.notEqual(status, 0);
+  assert.match(stderr, /catalog/i);
+  assert.equal(requested.length, 1, 'expected only the initial GET, no writes');
+  assert.ok(
+    requested.every((line) => !/POST/i.test(line)),
+    `expected no POST calls, got: ${requested.join(', ')}`
+  );
+});
+
+test('05-seed-catalog.js aborts before writes when the catalog response has an unexpected JSON shape', () => {
+  const { status, stderr, requested } = runWithStub(SEED_SCRIPT, [
+    { status: 200, json: { items: [], total: 0 } },
+  ]);
+
+  assert.notEqual(status, 0);
+  assert.match(stderr, /catalog/i);
+  assert.equal(requested.length, 1, 'expected only the initial GET, no writes');
+  assert.ok(
+    requested.every((line) => !/POST/i.test(line)),
+    `expected no POST calls, got: ${requested.join(', ')}`
+  );
+});
+
+test('05-seed-catalog.js performs zero writes when the catalog is fully seeded', () => {
+  const { status, stdout, requested } = runWithStub(SEED_SCRIPT, [
+    {
+      status: 200,
+      json: {
+        resources: [
+          { id: 'res-1', title: 'Resource One' },
+          { id: 'res-2', title: 'Resource Two' },
+          { id: 'res-3', title: 'Resource Three' },
+        ],
+      },
+    },
+  ]);
+
+  assert.equal(status, 0);
+  assert.match(stdout, /Catalog seeded ✅/);
+  assert.equal(requested.length, 1, 'expected only the initial GET, no writes');
+  assert.ok(
+    requested.every((line) => !/POST/i.test(line)),
+    `expected no POST calls, got: ${requested.join(', ')}`
+  );
+});
+
+test('05-seed-catalog.js creates only the second publisher when the first is fully seeded', () => {
+  const { status, stdout, requested } = runWithStub(SEED_SCRIPT, [
+    {
+      status: 200,
+      json: {
+        resources: [
+          { id: 'res-1', title: 'Resource One' },
+          { id: 'res-2', title: 'Resource Two' },
+        ],
+      },
+    },
+    { status: 200, json: { apiKey: 'pub2_api_key_654321' } },
+    { status: 200, json: { id: 'res-3', accessUrl: 'http://stub.local:3000/resources/res-3' } },
+    {
+      status: 200,
+      json: {
+        resources: [
+          { id: 'res-1', title: 'Resource One' },
+          { id: 'res-2', title: 'Resource Two' },
+          { id: 'res-3', title: 'Resource Three' },
+        ],
+      },
+    },
+  ]);
+
+  assert.equal(status, 0);
+  assert.match(stdout, /Catalog seeded ✅/);
+  const posts = requested.filter((line) => /POST/i.test(line));
+  assert.equal(posts.length, 2, `expected exactly 2 POST calls, got: ${posts.join(', ')}`);
+  assert.ok(
+    posts.some((line) => /publishers/i.test(line)),
+    `expected a publisher POST, got: ${posts.join(', ')}`
+  );
+  assert.ok(
+    posts.some((line) => /resources/i.test(line)),
+    `expected a resource POST, got: ${posts.join(', ')}`
+  );
+});
