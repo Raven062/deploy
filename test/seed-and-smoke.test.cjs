@@ -18,7 +18,7 @@ const SEED_SCRIPT = path.join(ROOT, 'scripts', '05-seed-catalog.js');
 const SMOKE_SCRIPT = path.join(ROOT, 'scripts', '06-smoke-test.js');
 const FETCH_STUB = path.join(__dirname, 'friendbot-fetch-stub.mjs');
 
-function runWithStub(scriptPath, scenario, extraEnv = {}) {
+function runWithStub(scriptPath, scenario, extraEnv = {}, scriptArgs = []) {
   const log = path.join(
     os.tmpdir(),
     `script-stub-${process.pid}-${Math.random().toString(36).slice(2)}.log`
@@ -30,7 +30,7 @@ function runWithStub(scriptPath, scenario, extraEnv = {}) {
   try {
     stdout = execFileSync(
       process.execPath,
-      ['--import', pathToFileURL(FETCH_STUB).href, scriptPath],
+      ['--import', pathToFileURL(FETCH_STUB).href, scriptPath, ...scriptArgs],
       {
         env: {
           ...process.env,
@@ -592,4 +592,136 @@ test('05-seed-catalog.js creates only the second publisher when the first is ful
     posts.some((line) => /resources/i.test(line)),
     `expected a resource POST, got: ${posts.join(', ')}`
   );
+test('06-smoke-test.js rejects missing flag values before any network calls', () => {
+  for (const args of [['--report'], ['--frontend-url']]) {
+    const { status, stderr, requested } = runWithStub(SMOKE_SCRIPT, [], {}, args);
+
+    assert.equal(status, 1, `expected exit 1 for ${args.join(' ')}`);
+    assert.match(
+      stderr,
+      new RegExp(args[0].replace(/^--/, '')),
+      `expected error mentioning ${args[0]}`
+    );
+    assert.equal(requested.length, 0, `expected no network calls for ${args.join(' ')}`);
+  }
+});
+
+test('06-smoke-test.js rejects a flag followed by another flag before any network calls', () => {
+  const cases = [
+    ['--report', '--frontend-url', 'http://frontend.local'],
+    ['--frontend-url', '--report', '/tmp/ignored-report.json'],
+  ];
+
+  for (const args of cases) {
+    const { status, stderr, requested } = runWithStub(SMOKE_SCRIPT, [], {}, args);
+
+    assert.equal(status, 1, `expected exit 1 for ${args.join(' ')}`);
+    assert.match(stderr, /--report|--frontend-url/);
+    assert.equal(requested.length, 0, `expected no network calls for ${args.join(' ')}`);
+  }
+});
+
+test('06-smoke-test.js rejects unsupported flags before any network calls', () => {
+  const { status, stderr, requested } = runWithStub(
+    SMOKE_SCRIPT,
+    [],
+    {},
+    ['--bogus-flag', 'value']
+  );
+
+  assert.equal(status, 1);
+  assert.match(stderr, /bogus-flag/);
+  assert.equal(requested.length, 0);
+});
+
+test('06-smoke-test.js rejects surplus positional URLs before any network calls', () => {
+  const { status, stderr, requested } = runWithStub(
+    SMOKE_SCRIPT,
+    [],
+    {},
+    ['http://frontend.local', 'http://extra.local']
+  );
+
+  assert.equal(status, 1);
+  assert.match(stderr, /unexpected|positional|argument/i);
+  assert.equal(requested.length, 0);
+});
+
+test('06-smoke-test.js accepts both --flag value and --flag=value assignment forms', () => {
+  const configJs = `window.APP_CONFIG = ${JSON.stringify({
+    network: 'testnet',
+    apiBase: 'http://stub.local:3000',
+  })};`;
+
+  const spaceReport = path.join(
+    os.tmpdir(),
+    `smoke-report-space-${process.pid}-${Math.random().toString(36).slice(2)}.json`
+  );
+  const equalsReport = path.join(
+    os.tmpdir(),
+    `smoke-report-equals-${process.pid}-${Math.random().toString(36).slice(2)}.json`
+  );
+
+  const space = runWithStub(
+    SMOKE_SCRIPT,
+    smokeScenario({ tail: [{ status: 200, text: configJs }] }),
+    { EXPECTED_NETWORK: 'testnet' },
+    ['--report', spaceReport, '--frontend-url', 'http://frontend.local']
+  );
+  const equals = runWithStub(
+    SMOKE_SCRIPT,
+    smokeScenario({ tail: [{ status: 200, text: configJs }] }),
+    { EXPECTED_NETWORK: 'testnet' },
+    [`--report=${equalsReport}`, '--frontend-url=http://frontend.local']
+  );
+
+  try {
+    assert.equal(space.status, 0, space.stderr);
+    assert.equal(equals.status, 0, equals.stderr);
+    assert.match(space.stdout, /7 passed  \/  0 failed/);
+    assert.match(equals.stdout, /7 passed  \/  0 failed/);
+    assert.ok(fs.existsSync(spaceReport), 'expected report for --flag value form');
+    assert.ok(fs.existsSync(equalsReport), 'expected report for --flag=value form');
+  } finally {
+    fs.rmSync(spaceReport, { force: true });
+    fs.rmSync(equalsReport, { force: true });
+  }
+});
+
+test('06-smoke-test.js writes a failed readiness check to --report when backend is unavailable', () => {
+  const reportPath = path.join(
+    os.tmpdir(),
+    `smoke-report-unavailable-${process.pid}-${Math.random().toString(36).slice(2)}.json`
+  );
+
+  // Point at a closed port so the readiness request fails immediately.
+  const { status, stderr } = runWithStub(
+    SMOKE_SCRIPT,
+    [],
+    { BACKEND_URL: 'http://127.0.0.1:1' },
+    ['--report', reportPath]
+  );
+
+  let raw = '';
+  try {
+    raw = fs.readFileSync(reportPath, 'utf8');
+  } finally {
+    fs.rmSync(reportPath, { force: true });
+  }
+
+  assert.notEqual(status, 0, 'expected nonzero exit when backend is unavailable');
+  assert.ok(!raw.includes('test-admin-key'), 'report must not contain admin credentials');
+
+  const report = JSON.parse(raw);
+  assert.ok(Array.isArray(report.checks));
+  const failed = report.checks.filter((c) => !c.ok);
+  assert.ok(failed.length >= 1, 'expected at least one failed check');
+  assert.match(failed[0].name, /readiness|ready|health/i);
+  assert.equal(typeof failed[0].error, 'string');
+  assert.ok(failed[0].error.length > 0, 'expected a sanitized error message');
+
+  const passedCount = report.checks.filter((c) => c.ok).length;
+  assert.equal(passedCount, 0, 'expected no passing checks when backend is unavailable');
+  assert.equal(failed.length, report.checks.length);
+  assert.match(stderr, /readiness|ready|health/i);
 });
