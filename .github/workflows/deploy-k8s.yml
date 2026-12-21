@@ -38,6 +38,15 @@ jobs:
     runs-on: ubuntu-latest
     # #158: hard ceiling for the whole deployment job.
     timeout-minutes: 30
+    # #358: serialize deploys targeting the same environment. Push, dispatch
+    # and manual runs can overlap and each patches shared resources and reads
+    # digests from live pods. The group is keyed by the target environment so
+    # staging and production never block each other, while every production
+    # trigger shares one group. cancel-in-progress is disabled so a running
+    # deployment is never cancelled mid-migration; a queued run waits instead.
+    concurrency:
+      group: deploy-k8s-${{ github.event.inputs.environment || 'production' }}
+      cancel-in-progress: false
     # Environment-scoped secrets/variables: KUBE_CONFIG plus the expected cluster
     # identity (KUBE_EXPECTED_CONTEXT, KUBE_EXPECTED_SERVER) for that environment.
     environment: ${{ github.event.inputs.environment || 'production' }}
@@ -473,7 +482,89 @@ jobs:
           kubectl apply --dry-run=client -f "$MANIFEST" > /dev/null
           echo "manifest=${MANIFEST}" >> "$GITHUB_OUTPUT"
 
-      - name: Apply manifests
+      # #356 / #357: apply prerequisites and the migration Job first, wait for
+      # the Job to complete, and only then apply the application Deployments.
+      # Each migration execution gets a unique, release-associated Job name so
+      # an immutable Job template is never reused and completion is tied to the
+      # intended release. An already-running migration Job is detected and
+      # preserved (never deleted) and the deploy fails rather than racing it.
+      - name: Apply prerequisites and run database migration
+        timeout-minutes: 15
+        id: migrate
+        env:
+          NAMESPACE: ${{ steps.target.outputs.namespace }}
+          KUSTOMIZE_DIR: ${{ steps.target.outputs.kustomize_dir }}
+          MIGRATION_JOB_TIMEOUT_SECONDS: '600'
+        run: |
+          set -euo pipefail
+          MIGRATION_JOB="backend-migrate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          # Detect an already-running migration Job and preserve it. Do not
+          # delete or reuse it; fail so the operator can decide.
+          ACTIVE=$(kubectl -n "$NAMESPACE" get jobs -o json \
+            | jq -r '[.items[]
+                | select(.metadata.name | startswith("backend-migrate"))
+                | select((.status.active // 0) > 0)
+                | .metadata.name] | .[]')
+          if [ -n "$ACTIVE" ]; then
+            echo "::error::A migration Job is already running in ${NAMESPACE}: ${ACTIVE}. Refusing to start a concurrent migration; it was left untouched."
+            exit 1
+          fi
+
+          # Render the overlay and apply only the prerequisites (Namespace,
+          # ConfigMaps, Secrets, ServiceAccounts, RBAC, Services, etc.) plus the
+          # migration Job. Deployments are applied after the migration succeeds.
+          RENDERED=$(kubectl kustomize "$KUSTOMIZE_DIR")
+
+          # Apply every non-Deployment, non-Job resource first.
+          printf '%s\n' "$RENDERED" \
+            | yq -N 'select(.kind != "Deployment" and .kind != "Job")' \
+            | kubectl apply -n "$NAMESPACE" -f -
+
+          # Apply the migration Job under a unique, release-associated name.
+          printf '%s\n' "$RENDERED" \
+            | yq -N 'select(.kind == "Job" and .metadata.name == "backend-migrate")' \
+            | yq -N '.metadata.name = strenv(MIGRATION_JOB)' \
+            | kubectl apply -n "$NAMESPACE" -f -
+
+          echo "MIGRATION_JOB=${MIGRATION_JOB}" >> "$GITHUB_ENV"
+
+          # Wait for the Job to complete with an explicit deadline. Fail on a
+          # failed Job or a timeout; only success advances the rollout.
+          DEADLINE=$(( $(date +%s) + MIGRATION_JOB_TIMEOUT_SECONDS ))
+          while true; do
+            STATUS=$(kubectl -n "$NAMESPACE" get job "$MIGRATION_JOB" -o json 2>/dev/null || echo '{}')
+            SUCCEEDED=$(jq -r '.status.succeeded // 0' <<< "$STATUS")
+            FAILED=$(jq -r '.status.failed // 0' <<< "$STATUS")
+            if [ "$SUCCEEDED" -ge 1 ]; then
+              echo "Migration Job ${MIGRATION_JOB} succeeded."
+              break
+            fi
+            if [ "$FAILED" -ge 1 ]; then
+              echo "::error::Migration Job ${MIGRATION_JOB} failed (failed=${FAILED})."
+              kubectl -n "$NAMESPACE" logs "job/${MIGRATION_JOB}" --tail=200 || true
+              exit 1
+            fi
+            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+              echo "::error::Migration Job ${MIGRATION_JOB} did not complete within ${MIGRATION_JOB_TIMEOUT_SECONDS}s."
+              kubectl -n "$NAMESPACE" describe job "$MIGRATION_JOB" || true
+              exit 1
+            fi
+            sleep 5
+          done
+
+          # Verify completion is associated with the intended release image.
+          EXPECTED_MIGRATE_IMAGE=$(printf '%s\n' "$RENDERED" \
+            | yq -N 'select(.kind == "Job" and .metadata.name == "backend-migrate") | .spec.template.spec.containers[] | select(.name == "migrate") | .image')
+          ACTUAL_MIGRATE_IMAGE=$(kubectl -n "$NAMESPACE" get job "$MIGRATION_JOB" \
+            -o jsonpath='{.spec.template.spec.containers[?(@.name=="migrate")].image}')
+          if [ "${ACTUAL_MIGRATE_IMAGE##*@}" != "${EXPECTED_MIGRATE_IMAGE##*@}" ]; then
+            echo "::error::Migration Job ${MIGRATION_JOB} ran image '${ACTUAL_MIGRATE_IMAGE}', expected '${EXPECTED_MIGRATE_IMAGE}'"
+            exit 1
+          fi
+          echo "Migration Job ${MIGRATION_JOB} verified against release image ${ACTUAL_MIGRATE_IMAGE}"
+
+      - name: Apply application Deployments
         timeout-minutes: 10
         env:
           MANIFEST: ${{ steps.render.outputs.manifest }}
@@ -502,17 +593,32 @@ jobs:
           set -euo pipefail
 
           # Digest of the image the live (not terminating) pods of a deployment run.
+          # #359: normalize collected imageIDs, reject empty or malformed values,
+          # and require exactly one unique complete promotable image reference.
           image_digest() {
-            local app="$1" container="$2" ids
-            ids=$(kubectl -n "$NAMESPACE" get pods -l "app=${app}" -o json \
+            local app="$1" container="$2" raw ids count
+            raw=$(kubectl -n "$NAMESPACE" get pods -l "app=${app}" -o json \
               | jq -r --arg c "$container" '[.items[]
                   | select(.metadata.deletionTimestamp == null)
                   | .status.containerStatuses[]?
                   | select(.name == $c)
                   | .imageID
-                  | sub("^[a-z-]+://"; "")] | unique | .[]')
-            if [ "$(printf '%s\n' "$ids" | grep -c 'sha256:[0-9a-f]\{64\}')" -ne 1 ]; then
-              echo "::error::Expected exactly one image digest for ${app}, got: ${ids:-<none>}" >&2
+                  | sub("^[a-z-]+://"; "")] | .[]')
+            if [ -z "$raw" ]; then
+              echo "::error::No imageID found for ${app} (container ${container})" >&2
+              return 1
+            fi
+            # Reject any value that is not a complete digest-pinned reference.
+            local bad
+            bad=$(printf '%s\n' "$raw" | grep -vE '^[^[:space:]]+@sha256:[0-9a-f]{64}$' || true)
+            if [ -n "$bad" ]; then
+              echo "::error::Unexpected imageID format for ${app}: ${bad}" >&2
+              return 1
+            fi
+            ids=$(printf '%s\n' "$raw" | sort -u)
+            count=$(printf '%s\n' "$ids" | grep -c .)
+            if [ "$count" -ne 1 ]; then
+              echo "::error::Expected exactly one unique image digest for ${app}, got ${count}: ${ids}" >&2
               return 1
             fi
             printf '%s' "$ids"
