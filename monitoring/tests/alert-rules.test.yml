@@ -225,6 +225,88 @@ tests:
         alertname: BackendAvailabilityErrorBudgetSlowBurn
         exp_alerts: []
 
+  # Isolation: a failing staging backend must alert on its own namespace even
+  # while production is healthy and an unrelated service is very busy.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="backend",namespace="staging",status="500"}'
+        values: '0+60x10'
+      - series: 'http_requests_total{job="backend",namespace="staging",status="200"}'
+        values: '0+540x10'
+      - series: 'http_requests_total{job="backend",namespace="production",status="500"}'
+        values: '0+0x10'
+      - series: 'http_requests_total{job="backend",namespace="production",status="200"}'
+        values: '0+600x10'
+      - series: 'http_requests_total{job="unrelated",namespace="other",status="500"}'
+        values: '0+6000x10'
+      - series: 'http_requests_total{job="unrelated",namespace="other",status="200"}'
+        values: '0+0x10'
+      - series: 'http_request_duration_seconds_bucket{job="backend",namespace="staging",le="0.5"}'
+        values: '0+10x10'
+      - series: 'http_request_duration_seconds_bucket{job="backend",namespace="staging",le="+Inf"}'
+        values: '0+100x10'
+      - series: 'http_request_duration_seconds_bucket{job="backend",namespace="production",le="0.5"}'
+        values: '0+100x10'
+      - series: 'http_request_duration_seconds_bucket{job="backend",namespace="production",le="+Inf"}'
+        values: '0+100x10'
+      - series: 'http_request_duration_seconds_bucket{job="unrelated",namespace="other",le="0.5"}'
+        values: '0+0x10'
+      - series: 'http_request_duration_seconds_bucket{job="unrelated",namespace="other",le="+Inf"}'
+        values: '0+1000x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HighErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              team: backend
+              job: backend
+              namespace: staging
+            exp_annotations:
+              summary: "High HTTP error rate in staging (10%)"
+              description: "More than 5% of backend HTTP requests in namespace staging have returned 5xx responses over the last 5 minutes."
+              runbook_url: https://github.com/example/soroban-backend/blob/main/docs/runbooks/http-5xx.md
+      - eval_time: 10m
+        alertname: HighRequestLatency
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              team: backend
+              job: backend
+              namespace: staging
+            exp_annotations:
+              summary: "High HTTP request latency in staging"
+              description: "More than 10% of backend HTTP requests in namespace staging have exceeded 0.5s over the last 5 minutes."
+              runbook_url: https://github.com/example/soroban-backend/blob/main/docs/runbooks/http-latency.md
+
+  # Isolation: errors and latency confined to an unrelated high-volume service
+  # must not fire the backend HTTP alerts.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="backend",namespace="production",status="500"}'
+        values: '0+0x10'
+      - series: 'http_requests_total{job="backend",namespace="production",status="200"}'
+        values: '0+600x10'
+      - series: 'http_requests_total{job="unrelated",namespace="other",status="500"}'
+        values: '0+6000x10'
+      - series: 'http_requests_total{job="unrelated",namespace="other",status="200"}'
+        values: '0+0x10'
+      - series: 'http_request_duration_seconds_bucket{job="backend",namespace="production",le="0.5"}'
+        values: '0+100x10'
+      - series: 'http_request_duration_seconds_bucket{job="backend",namespace="production",le="+Inf"}'
+        values: '0+100x10'
+      - series: 'http_request_duration_seconds_bucket{job="unrelated",namespace="other",le="0.5"}'
+        values: '0+0x10'
+      - series: 'http_request_duration_seconds_bucket{job="unrelated",namespace="other",le="+Inf"}'
+        values: '0+1000x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HighErrorRate
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: HighRequestLatency
+        exp_alerts: []
+
   # Shared metric fixture set: the canonical series names and labels used by
   # the alert rules, the Alertmanager route regression fixtures and the
   # Grafana PromQL validation. Keep this in sync with
