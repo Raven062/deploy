@@ -528,6 +528,20 @@ jobs:
           writeFileSync('.env', Object.entries(env).map(([k,v]) => k+'='+v+'\n').join(''), {mode: 0o600});
           appendFileSync(process.env.GITHUB_ENV, 'ADMIN_API_KEY='+env.ADMIN_API_KEY+'\nBACKEND_URL='+env.BASE_URL+'\n');
           JS
+      - name: Verify disposable admin key is shared with the stack
+        # The key is generated per run, masked above, written to .env for the
+        # backend container and exported via GITHUB_ENV for the smoke client.
+        # Only presence is asserted here; the value is never printed.
+        run: |
+          if [ -z "${ADMIN_API_KEY:-}" ]; then
+            echo "::error::ADMIN_API_KEY was not exported for the smoke client"
+            exit 1
+          fi
+          if ! grep -q '^ADMIN_API_KEY=' .env; then
+            echo "::error::ADMIN_API_KEY missing from generated .env"
+            exit 1
+          fi
+          echo "Disposable admin key provisioned for backend and smoke client"
       - name: Check env (compose)
         run: node scripts/check-env.js --target compose --env-file .env
       - name: Set up verified PostgreSQL TLS for the isolated stack
@@ -601,7 +615,12 @@ jobs:
         # fetched and its network/API base are verified against this deployment.
         env:
           SMOKE_FRONTEND_URL: ${{ vars.SMOKE_FRONTEND_URL }}
+          ADMIN_API_KEY: ${{ env.ADMIN_API_KEY }}
         run: |
+          if [ -z "${ADMIN_API_KEY:-}" ]; then
+            echo "::error::ADMIN_API_KEY is not set for the smoke client"
+            exit 1
+          fi
           args=(--report smoke-report.json)
           if [ -n "${SMOKE_FRONTEND_URL:-}" ]; then
             args+=(--frontend-url "${SMOKE_FRONTEND_URL}")
@@ -616,7 +635,13 @@ jobs:
           if-no-files-found: ignore
       - name: Dump logs on failure
         if: failure()
-        run: docker compose logs --no-color
+        run: |
+          # Redact the disposable admin key before publishing logs.
+          if [ -n "${ADMIN_API_KEY:-}" ]; then
+            docker compose logs --no-color | sed "s/${ADMIN_API_KEY}/[REDACTED]/g"
+          else
+            docker compose logs --no-color
+          fi
       - name: Tear down
         if: always()
         run: docker compose down -v
